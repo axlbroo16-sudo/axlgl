@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axlgl"
+version = "3.0.0"
+description = "Fast, cross-platform ModernGL PBR cinema renderer (~90% Blender EEVEE quality at 6x-60x speed, zero Blender install)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "moderngl>=5.8.0",
+    "trimesh>=4.0.0",
+    "numpy>=1.24.0",
+    "Pillow>=10.0.0",
+    "scipy>=1.10.0",
+]
+
+[project.scripts]
+axlgl = "axlgl.renderer:main"
+
+[tool.setuptools.packages.find]
+include = ["axlgl*"]
