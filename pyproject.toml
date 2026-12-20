@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "axlgl"
-version = "3.0.0"
+version = "5.6.0"
 description = "Fast, cross-platform ModernGL PBR cinema renderer (~90% Blender EEVEE quality at 6x-60x speed, zero Blender install)."
 readme = "README.md"
 license = {text = "MIT"}

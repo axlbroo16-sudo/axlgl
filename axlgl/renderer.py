@@ -17,8 +17,10 @@ import json
 import struct
 import math
 import os
+import queue
 import random
 import subprocess
+import threading
 import sys
 import time
 import wave
@@ -33,6 +35,124 @@ try:
     import trimesh
 except Exception:
     trimesh = None
+
+
+# v5.6: Direct FFmpeg / NVENC Segment Pipe (async writer + GPU vflip + Rec.709 faststart)
+class _AsyncPipeWriter:
+    """Bounded-queue background writer to keep GPU rendering decoupled from FFmpeg stdin I/O."""
+
+    def __init__(self, proc, max_queue=4):
+        self._proc = proc
+        self._q = queue.Queue(maxsize=max(1, int(max_queue)))
+        self._err = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                item = self._q.get()
+                if item is None:
+                    break
+                self._proc.stdin.write(item)
+        except Exception as exc:
+            self._err = exc
+
+    def write(self, data):
+        if self._err is not None:
+            raise self._err
+        if self._closed:
+            raise RuntimeError("_AsyncPipeWriter is already closed")
+        while True:
+            if self._err is not None:
+                raise self._err
+            try:
+                self._q.put(data, timeout=0.25)
+                return
+            except queue.Full:
+                continue
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._q.put(None, timeout=10.0)
+        except Exception:
+            pass
+        self._thread.join()
+        err_bytes = b""
+        try:
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                self._proc.stdin.close()
+        except Exception as exc:
+            if self._err is None:
+                self._err = exc
+        try:
+            if self._proc.stderr is not None:
+                err_bytes = self._proc.stderr.read() or b""
+        except Exception:
+            pass
+        rc = self._proc.wait()
+        if self._err is not None:
+            msg = err_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg pipe writer error: {self._err}" + (f" | stderr={msg}" if msg else "")) from self._err
+        if rc != 0:
+            msg = err_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg exited with code {rc}" + (f" | stderr={msg}" if msg else ""))
+
+
+def _build_ffmpeg_pipe_cmd(out_path, width, height, fps, vo_wav=None, gpu_vflip=True):
+    """Build FFmpeg rawvideo->MP4 command with h264_nvenc auto-probe, Rec.709 tags, and faststart."""
+    req_codec = os.environ.get("AXLGL_CODEC", "auto").strip().lower()
+    nvenc_cq = os.environ.get("AXLGL_NVENC_CQ", "14").strip()
+    nvenc_preset = os.environ.get("AXLGL_NVENC_PRESET", "p4").strip()
+    x264_crf = os.environ.get("AXLGL_X264_CRF", "12").strip()
+    x264_preset = os.environ.get("AXLGL_X264_PRESET", "veryfast").strip()
+
+    nvenc_args = ["-preset", nvenc_preset, "-rc", "vbr", "-cq", nvenc_cq, "-b:v", "0", "-pix_fmt", "yuv420p"]
+    x264_args = ["-preset", x264_preset, "-crf", x264_crf, "-pix_fmt", "yuv420p"]
+
+    if req_codec in ("h264_nvenc", "nvenc"):
+        codec = "h264_nvenc"
+    elif req_codec in ("libx264", "x264", "cpu"):
+        codec = "libx264"
+    else:
+        _probe = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                "-c:v", "h264_nvenc", *nvenc_args,
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+        )
+        if _probe.returncode == 0:
+            codec = "h264_nvenc"
+        else:
+            _p_lines = (_probe.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+            _p_msg = _p_lines[-1] if _p_lines else "unknown error"
+            print(f"[PIPE v5.6] h264_nvenc probe failed (rc={_probe.returncode}): {_p_msg} -> falling back to libx264")
+            codec = "libx264"
+
+    ff_cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps), "-i", "-",
+    ]
+    if vo_wav and os.path.isfile(vo_wav):
+        ff_cmd += ["-i", vo_wav, "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    if not gpu_vflip:
+        ff_cmd += ["-vf", "vflip"]
+    ff_cmd += [
+        "-c:v", codec,
+        *(nvenc_args if codec == "h264_nvenc" else x264_args),
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+    return ff_cmd, codec
 
 
 FALLBACK_LOOKS = {
@@ -102,6 +222,41 @@ WEATHER_PRESETS = {
 
 INDOOR_SET_KEYS = ("room", "bedroom", "studio", "hall", "kitchen", "office", "cafe", "interior", "class", "shop", "den")
 DARK_LOOK_KEYS = ("midnight", "blue_bedroom", "night", "hall_night", "pc_den")
+TWILIGHT_LOOK_KEYS = ("pink_sunset", "dusk", "sunset", "balcony")
+
+def load_eevee_calib(calib_path=None, calib_dict=None):
+    """Load optional EEVEE auto-calibration profile (CLI --calib, AXLGL_CALIB, or sidecar axlgl_eevee_calib.json)."""
+    if isinstance(calib_dict, dict):
+        return calib_dict
+    cands = []
+    if calib_path:
+        cands.append(calib_path)
+    env_p = os.environ.get("AXLGL_CALIB", "").strip()
+    if env_p:
+        cands.append(env_p)
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "axlgl_eevee_calib.json"))
+    for p in cands:
+        if p and os.path.isfile(p):
+            try:
+                return json.loads(Path(p).read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {}
+
+def _get_calib_params(calib, look_key, set_name):
+    if not isinstance(calib, dict):
+        return {}
+    out = dict(calib.get("global", {}))
+    looks_map = calib.get("looks", {})
+    sets_map = calib.get("sets", {})
+    if look_key and look_key in looks_map:
+        out.update(looks_map[look_key])
+    if set_name and set_name in sets_map:
+        out.update(sets_map[set_name])
+    pair_key = f"{set_name}:{look_key}" if (set_name and look_key) else ""
+    if pair_key and pair_key in sets_map:
+        out.update(sets_map[pair_key])
+    return out
 ACCESSORY_KEYS = ("accessory", "hair", "hat", "beanie", "headphone", "glass", "chain", "neck", "ear", "hood", "cap", "mask", "scarf")
 
 RIG_SOCKETS = {
@@ -132,8 +287,8 @@ JOINT_ALIASES = {
     "Left Leg":  ("Left Leg", "lleg", "left_leg"),
 }
 
-SKIN_SRGB_255 = (244, 204, 184)
-SKIN_LIN = ((244 / 255.0) ** 2.2, (204 / 255.0) ** 2.2, (184 / 255.0) ** 2.2)
+SKIN_SRGB_255 = (236, 178, 138)
+SKIN_LIN = ((236 / 255.0) ** 2.2, (178 / 255.0) ** 2.2, (138 / 255.0) ** 2.2)
 
 
 def _srgb_to_lin(rgb):
@@ -215,19 +370,40 @@ def create_context():
         return moderngl.create_standalone_context()
 
 
-def resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir="."):
+def _validate_sh_l2(arr):
+    if not isinstance(arr, list) or len(arr) != 9:
+        return False
+    for row in arr:
+        if not isinstance(row, (list, tuple)) or len(row) < 3:
+            return False
+        for c in row[:3]:
+            if not isinstance(c, (int, float)) or not math.isfinite(float(c)):
+                return False
+    l0 = arr[0]
+    dc_lum = (0.2126 * float(l0[0]) + 0.7152 * float(l0[1]) + 0.0722 * float(l0[2])) * 0.28209479
+    return dc_lum > 1e-5
+
+
+def resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir=".", calib=None):
     base = dict(FALLBACK_LOOKS.get(look_name, FALLBACK_LOOKS["daylight"]))
     for k in ("sky_top", "sky_bot", "sun_col", "amb_col", "haze_col"):
         base[k] = _srgb_to_lin(base[k])
     point_lights = []
     is_indoor = any(k in (set_name or "").lower() for k in INDOOR_SET_KEYS)
-    is_dark = any(k in (look_name or "").lower() or k in (set_name or "").lower() for k in DARK_LOOK_KEYS)
+    _lk_low = (look_name or "").strip().lower()
+    _is_explicit_warm = any(k in _lk_low for k in ("warm", "studio", "daylight", "golden", "sunset"))
+    is_dark = (not _is_explicit_warm) and any(k in _lk_low or k in (set_name or "").lower() for k in DARK_LOOK_KEYS)
+    is_twilight = (not is_dark) and any(k in _lk_low or k in (set_name or "").lower() for k in TWILIGHT_LOOK_KEYS)
     resolved_look_key = look_name or "daylight"
 
+    base["sh_l2"] = None
+    base["sh_source"] = None
+    _lj_loaded = None
     lj_path = os.path.join(glb_cache_dir, "sets", f"{set_name}_lights.json")
     if os.path.isfile(lj_path):
         try:
             lj = json.loads(Path(lj_path).read_text(encoding="utf-8"))
+            _lj_loaded = lj
             has_sun = False
             for lt in lj.get("lights", []):
                 ltype = str(lt.get("type", "")).upper()
@@ -239,7 +415,7 @@ def resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir="."):
                     if np.linalg.norm(d) > 1e-4:
                         base["sun_dir"] = tuple((-d / np.linalg.norm(d)).tolist())
                     base["sun_col"] = col_lin
-                    base["sun_int"] = max(0.05, min(2.2, energy * (0.28 if is_dark else 0.42)))
+                    base["sun_int"] = max(0.04, min(2.2, energy * (0.24 if is_dark else (0.20 if is_twilight else 0.42))))
                 elif ltype in ("POINT", "AREA", "SPOT"):
                     pos = tuple(float(v) for v in lt.get("pos", [0.0, 0.0, 4.0])[:3])
                     # Scale point lights relative to whether an active daylight SUN is present
@@ -268,21 +444,48 @@ def resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir="."):
                     )
                     indoor_bg = tuple(max(0.008, min(0.08, float(wb[i]) * 0.08)) for i in range(3))
                 else:
-                    ws = max(0.04, min(0.75, float(lj["world_strength"]) * (0.30 if is_dark else 0.68)))
+                    ws = max(0.03, min(0.75, float(lj["world_strength"]) * (0.26 if is_dark else (0.24 if is_twilight else 0.62))))
                     base["amb_col"] = tuple(max(0.018, float(wb[i]) * ws) for i in range(3))
                     if is_indoor:
                         indoor_bg = tuple(max(0.008, min(0.14, float(wb[i]) * max(0.18, float(lj["world_strength"]) * 0.35))) for i in range(3))
             lk = lj.get("look") or {}
-            if lk.get("name"): resolved_look_key = str(lk["name"])
-            if "sky_top" in lk: base["sky_top"] = _srgb_to_lin(_hex_to_srgb(lk["sky_top"]))
-            if "sky_bot" in lk or "sky_horizon" in lk:
-                base["sky_bot"] = _srgb_to_lin(_hex_to_srgb(lk.get("sky_bot", lk.get("sky_horizon"))))
+            explicit_lk = (look_name or "").strip().lower()
+            has_explicit_look = explicit_lk in FALLBACK_LOOKS
+            if (not has_explicit_look) and lk.get("name"):
+                resolved_look_key = str(lk["name"])
+            if not has_explicit_look:
+                if "sky_top" in lk: base["sky_top"] = _srgb_to_lin(_hex_to_srgb(lk["sky_top"]))
+                if "sky_bot" in lk or "sky_horizon" in lk:
+                    base["sky_bot"] = _srgb_to_lin(_hex_to_srgb(lk.get("sky_bot", lk.get("sky_horizon"))))
+            elif is_dark and explicit_lk in ("blue_bedroom", "midnight", "night", "dark", "rain"):
+                # v4.7: Only cool-tint room lamps when bake.json explicitly requests blue/midnight/dark (never warm_studio!)
+                cool_t = (0.42, 0.56, 1.25)
+                point_lights = [
+                    (p, (col[0] * cool_t[0], col[1] * cool_t[1], min(1.0, col[2] * cool_t[2])), max(0.04, pw * 0.48))
+                    for (p, col, pw) in point_lights
+                ]
+                base["amb_col"] = _srgb_to_lin(FALLBACK_LOOKS[explicit_lk]["amb_col"])
+                indoor_bg = tuple(c * 0.35 for c in base["amb_col"])
+            elif is_twilight:
+                # v4.2: Preserve EEVEE cool purple-violet twilight bounce on neon_balcony
+                violet_amb = _srgb_to_lin((0.26, 0.13, 0.40))
+                base["amb_col"] = tuple(base["amb_col"][i] * 0.20 + violet_amb[i] * 0.80 for i in range(3))
+                base["sun_col"] = tuple(base["sun_col"][i] * 0.50 + _srgb_to_lin((0.96, 0.66, 0.84))[i] * 0.50 for i in range(3))
             if is_indoor:
                 # Apply indoor world_bg AFTER look sky overrides so outdoor daylight sky never bleeds through indoor gaps
-                bg_use = indoor_bg if indoor_bg is not None else (0.018, 0.032, 0.040)
-                base["sky_top"] = tuple(c * 0.82 for c in bg_use)
+                bg_use = indoor_bg if indoor_bg is not None else (0.014, 0.022, 0.028)
+                if "den" in (set_name or "").lower():
+                    # v4.9: Dark charcoal-teal sky backdrop + disciplined dark-slate indoor ambient (keeps back wall ~0.13 sRGB like EEVEE)
+                    teal_bg = (0.0025, 0.0042, 0.0048)
+                    bg_use = teal_bg
+                    den_amb = (0.026, 0.030, 0.036)
+                    base["amb_col"] = tuple(base["amb_col"][i] * 0.12 + den_amb[i] * 0.88 for i in range(3))
+                base["sky_top"] = tuple(c * 0.78 for c in bg_use)
                 base["sky_bot"] = bg_use
             if "haze_color" in lk: base["haze_col"] = _srgb_to_lin(_hex_to_srgb(lk["haze_color"]))
+            if is_twilight:
+                # v4.2: Apply violet twilight haze AFTER lk["haze_color"] so balcony floor/fog never washes warm brown
+                base["haze_col"] = _srgb_to_lin((0.30, 0.13, 0.38))
             if "bloom" in lk: base["bloom"] = max(0.08, min(0.36, float(lk["bloom"])))
             if "exposure" in lk: base["exposure"] = float(lk["exposure"])
             if "sat" in lk: base["sat"] = float(lk["sat"])
@@ -301,10 +504,41 @@ def resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir="."):
             min(base["amb_col"][1], 0.026),
             max(0.045, min(base["amb_col"][2], 0.085)),
         )
-    elif "sunset" in (look_name or "").lower() or "balcony" in (set_name or "").lower():
-        base["amb_col"] = tuple(c * 0.72 for c in base["amb_col"])
+    elif is_twilight:
+        base["amb_col"] = tuple(c * 0.62 for c in base["amb_col"])
 
     base["look_key"] = resolved_look_key
+    if _lj_loaded is not None:
+        _probes = _lj_loaded.get("sh_probes") or {}
+        _sh_cands = [
+            (resolved_look_key, _probes.get(resolved_look_key)),
+            (str(look_name or ""), _probes.get(str(look_name or ""))),
+            ("default", _lj_loaded.get("sh_l2")),
+        ]
+        for _sk, _sc in _sh_cands:
+            if _validate_sh_l2(_sc):
+                base["sh_l2"] = [[float(c) for c in row[:3]] for row in _sc]
+                base["sh_source"] = _sk
+                break
+    cp = _get_calib_params(calib, resolved_look_key, set_name)
+    if cp:
+        base["sun_int"] = max(0.01, base["sun_int"] * float(cp.get("sun_mult", 1.0)))
+        am = float(cp.get("amb_mult", 1.0))
+        tr = float(cp.get("amb_r", 1.0))
+        tg = float(cp.get("amb_g", 1.0))
+        tb = float(cp.get("amb_b", 1.0))
+        tint = (tr, tg, tb)
+        base["amb_col"] = tuple(max(0.003, base["amb_col"][i] * am * tint[i]) for i in range(3))
+        base["haze_col"] = tuple(max(0.003, base["haze_col"][i] * tint[i]) for i in range(3))
+        if not is_indoor:
+            base["sun_col"] = tuple(max(0.02, min(1.5, base["sun_col"][i] * (0.45 + 0.55 * tint[i]))) for i in range(3))
+        pm = float(cp.get("pt_mult", 1.0))
+        if abs(pm - 1.0) > 1e-4:
+            point_lights = [(p, col, max(0.02, pw * pm)) for (p, col, pw) in point_lights]
+    if is_indoor and "den" in (set_name or "").lower():
+        # v4.8: Kill outdoor sun bleed + keep dark haze_col without crushing real EEVEE world_bg ambient
+        base["sun_int"] = min(float(base.get("sun_int", 0.04)), 0.04)
+        base["haze_col"] = (0.0025, 0.0042, 0.0048)
     point_lights.sort(key=lambda x: x[2], reverse=True)
     return base, point_lights[:8], is_indoor
 
@@ -663,14 +897,15 @@ def load_glb_primitives(ctx, prog_main, prog_sh, glb_path, pivot_offset=None, pa
             metal = float(getattr(mat, "metallicFactor", 0.0) or 0.0)
             ef = getattr(mat, "emissiveFactor", None)
             if ef is not None and len(ef) >= 3:
-                emit_col = tuple(float(x) * 1.35 for x in ef[:3])
+                # v4.5: Physical EEVEE emission strength (1.15x instead of 2.65x -> stops CD & screen blowout)
+                emit_col = tuple(float(x) * 1.15 for x in ef[:3])
             comp_skin = (part_name in ("Torso", "Right Arm", "Left Arm", "Right Leg", "Left Leg") and not is_acc)
             tex_albedo = _upload_pil_tex(ctx, getattr(mat, "baseColorTexture", None) or getattr(mat, "image", None), composite_skin=comp_skin)
             tex_norm = _upload_pil_tex(ctx, getattr(mat, "normalTexture", None))
             tex_emit = _upload_pil_tex(ctx, getattr(mat, "emissiveTexture", None))
             tex_mr = _upload_pil_tex(ctx, getattr(mat, "metallicRoughnessTexture", None))
         prims.append({
-            "vao_main": vao_m, "vao_sh": vao_s, "color": col, "rough": rough,
+            "vao_main": vao_m, "vao_sh": vao_s, "sh_verts": verts, "color": col, "rough": rough,
             "metal": metal, "emit_col": emit_col, "tex": tex_albedo,
             "norm_tex": tex_norm, "emit_tex": tex_emit, "mr_tex": tex_mr,
             "is_base_head": is_base_head,
@@ -678,9 +913,194 @@ def load_glb_primitives(ctx, prog_main, prog_sh, glb_path, pivot_offset=None, pa
     return prims, head_bounds
 
 
+def _build_merged_shadow_vao(ctx, prog_sh, prims, prog_vel=None):
+    """Merge all shadow-pass triangle positions into 1 shared VBO (optionally also creating a velocity VAO)."""
+    chunks = []
+    for p in prims:
+        v = p.pop("sh_verts", None)
+        if v is not None and len(v) > 0:
+            chunks.append(v)
+    if not chunks:
+        return (None, None) if prog_vel is not None else None
+    merged = np.vstack(chunks) if len(chunks) > 1 else chunks[0]
+    merged = np.ascontiguousarray(merged, dtype="f4")
+    vbo_m = ctx.buffer(merged.tobytes())
+    vao_s = ctx.vertex_array(prog_sh, [(vbo_m, "3f", "in_pos")])
+    if prog_vel is not None:
+        vao_v = ctx.vertex_array(prog_vel, [(vbo_m, "3f", "in_pos")])
+        return vao_s, vao_v
+    return vao_s
+
+
 # ---- Shaders ----
 SHADOW_VS = "#version 330\nin vec3 in_pos;\nuniform mat4 u_light_vp;\nuniform mat4 u_model;\nvoid main(){gl_Position=u_light_vp*u_model*vec4(in_pos,1.0);}\n"
 SHADOW_FS = "#version 330\nvoid main(){}\n"
+
+# v5.5: Velocity Buffer (RG16F) + Neighborhood-Clamped Real TAA + 16-Tap Per-Pixel Motion Blur
+VEL_VS = """
+#version 330
+in vec3 in_pos;
+uniform mat4 u_vp;
+uniform mat4 u_prev_vp;
+uniform mat4 u_model;
+uniform mat4 u_prev_model;
+out vec4 v_curr_clip;
+out vec4 v_prev_clip;
+void main() {
+    v_curr_clip = u_vp * u_model * vec4(in_pos, 1.0);
+    v_prev_clip = u_prev_vp * u_prev_model * vec4(in_pos, 1.0);
+    gl_Position = v_curr_clip;
+}
+"""
+
+VEL_FS = """
+#version 330
+in vec4 v_curr_clip;
+in vec4 v_prev_clip;
+out vec2 f_vel;
+void main() {
+    vec2 curr_uv = v_curr_clip.xy / max(abs(v_curr_clip.w), 1e-5) * 0.5 + 0.5;
+    vec2 prev_uv = v_prev_clip.xy / max(abs(v_prev_clip.w), 1e-5) * 0.5 + 0.5;
+    vec2 vel = curr_uv - prev_uv;
+    if (any(isnan(vel)) || any(isinf(vel))) vel = vec2(0.0);
+    f_vel = clamp(vel, vec2(-0.25), vec2(0.25));
+}
+"""
+
+VEL_BG_FS = """
+#version 330
+in vec2 v_uv;
+out vec2 f_vel;
+uniform mat4 u_inv_vp;
+uniform mat4 u_prev_vp;
+void main() {
+    vec4 ndc = vec4(v_uv * 2.0 - 1.0, 0.999, 1.0);
+    vec4 wp = u_inv_vp * ndc;
+    vec3 w = wp.xyz / max(abs(wp.w), 1e-5);
+    vec4 pclip = u_prev_vp * vec4(w, 1.0);
+    vec2 prev_uv = pclip.xy / max(abs(pclip.w), 1e-5) * 0.5 + 0.5;
+    vec2 vel = v_uv - prev_uv;
+    if (any(isnan(vel)) || any(isinf(vel))) vel = vec2(0.0);
+    f_vel = clamp(vel, vec2(-0.25), vec2(0.25));
+}
+"""
+
+TAA_RESOLVE_FS = """
+#version 330
+in vec2 v_uv;
+out vec4 f_color;
+uniform sampler2D u_curr;
+uniform sampler2D u_hist;
+uniform sampler2D u_vel;
+uniform vec2 u_texel;
+
+vec3 _rgb_to_ycocg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+        0.50 * c.r - 0.50 * c.b,
+       -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+    );
+}
+vec3 _ycocg_to_rgb(vec3 y) {
+    return vec3(
+        y.x + y.y - y.z,
+        y.x + y.z,
+        y.x - y.y - y.z
+    );
+}
+
+void main() {
+    // 3x3 max-velocity dilation so moving silhouettes never ghost
+    vec2 best_vel = texture(u_vel, v_uv).rg;
+    float best_l2 = dot(best_vel, best_vel);
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 curr = texture(u_curr, v_uv).rgb;
+    if (any(isnan(curr)) || any(isinf(curr))) curr = vec3(0.0);
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            vec2 suv = clamp(v_uv + vec2(float(ox), float(oy)) * u_texel, vec2(0.0005), vec2(0.9995));
+            vec3 s = texture(u_curr, suv).rgb;
+            if (any(isnan(s)) || any(isinf(s))) s = vec3(0.0);
+            vec3 yc = _rgb_to_ycocg(s);
+            m1 += yc;
+            m2 += yc * yc;
+            vec2 vv = texture(u_vel, suv).rg;
+            float vl2 = dot(vv, vv);
+            if (vl2 > best_l2) { best_l2 = vl2; best_vel = vv; }
+        }
+    }
+    m1 /= 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
+    vec3 bmin = m1 - 1.25 * sigma;
+    vec3 bmax = m1 + 1.25 * sigma;
+
+    vec2 prev_uv = v_uv - best_vel;
+    float speed = sqrt(best_l2);
+    float alpha = 1.0;
+    vec3 hist = curr;
+    if (prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
+        vec3 h_raw = texture(u_hist, prev_uv).rgb;
+        if (any(isnan(h_raw)) || any(isinf(h_raw))) h_raw = curr;
+        vec3 h_yc = clamp(_rgb_to_ycocg(h_raw), bmin, bmax);
+        hist = max(_ycocg_to_rgb(h_yc), vec3(0.0));
+        alpha = mix(0.14, 0.55, smoothstep(0.0, 0.02, speed));
+    }
+    vec3 out_c = mix(hist, curr, alpha);
+    if (any(isnan(out_c)) || any(isinf(out_c))) out_c = curr;
+    f_color = vec4(clamp(out_c, vec3(0.0), vec3(64.0)), 1.0);
+}
+"""
+
+VEL_MB_FS = """
+#version 330
+in vec2 v_uv;
+out vec4 f_color;
+uniform sampler2D u_tex;
+uniform sampler2D u_vel;
+uniform sampler2D u_depth;
+uniform float u_mb_scale;
+uniform float u_jitter_seed;
+
+float _mb_ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p + vec2(u_jitter_seed * 13.7, u_jitter_seed * 27.3), vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    vec3 center = texture(u_tex, v_uv).rgb;
+    vec2 vel = texture(u_vel, v_uv).rg * u_mb_scale;
+    float vlen = length(vel);
+    if (vlen < 0.0004) {
+        f_color = vec4(center, 1.0);
+        return;
+    }
+    if (vlen > 0.045) {
+        vel *= (0.045 / vlen);
+        vlen = 0.045;
+    }
+    float d0 = texture(u_depth, v_uv).r;
+    float jit = _mb_ign(gl_FragCoord.xy) - 0.5;
+    const int TAPS = 16;
+    vec3 acc = center;
+    float wsum = 1.0;
+    for (int i = 0; i < TAPS; i++) {
+        float t = ((float(i) + 0.5 + jit * 0.65) / float(TAPS)) - 0.5;
+        vec2 suv = clamp(v_uv + vel * t, vec2(0.0005), vec2(0.9995));
+        float dt = texture(u_depth, suv).r;
+        float tvel = length(texture(u_vel, suv).rg * u_mb_scale);
+        // Prevent stationary foreground hero from being smeared by fast-moving background
+        float w = (dt <= d0 + 0.015 || tvel >= vlen * 0.5) ? 1.0 : 0.15;
+        vec3 sc = texture(u_tex, suv).rgb;
+        if (any(isnan(sc)) || any(isinf(sc))) sc = center;
+        acc += sc * w;
+        wsum += w;
+    }
+    vec3 out_m = acc / max(wsum, 1e-4);
+    if (any(isnan(out_m)) || any(isinf(out_m))) out_m = center;
+    f_color = vec4(clamp(out_m, vec3(0.0), vec3(64.0)), 1.0);
+}
+"""
+
 
 QUAD_VS = """
 #version 330
@@ -726,7 +1146,7 @@ in vec3 v_norm;
 in vec4 v_light_pos;
 out vec4 f_color;
 uniform sampler2D u_face_tex;
-uniform sampler2DShadow u_shadow_map;
+uniform sampler2D u_shadow_map;
 uniform vec3 u_face_tint;
 uniform vec3 u_sun_dir;
 uniform vec3 u_sun_col;
@@ -749,7 +1169,7 @@ void main() {
     vec3 proj = v_light_pos.xyz / v_light_pos.w * 0.5 + 0.5;
     float sh = 1.0;
     if (proj.z <= 1.0 && proj.x >= 0.0 && proj.x <= 1.0 && proj.y >= 0.0 && proj.y <= 1.0) {
-        sh = texture(u_shadow_map, vec3(proj.xy, proj.z - 0.0006));
+        sh = (texture(u_shadow_map, proj.xy).r >= proj.z - 0.0006) ? 1.0 : 0.0;
     }
     vec3 direct = (albedo / PI) * u_sun_col * u_sun_int * ndl * sh;
     vec3 gi_b = vec3(0.0);
@@ -812,7 +1232,7 @@ void main() {
     vec2 d = v_uv * 2.0 - 1.0;
     float r = dot(d, d);
     if (r > 1.0) discard;
-    float a = pow(max(1.0 - r, 0.0), 1.8) * u_alpha;
+    float a = pow(max(1.0 - r, 0.0), 1.45) * u_alpha;
     f_color = vec4(0.0, 0.0, 0.0, a);
 }
 """
@@ -861,7 +1281,7 @@ uniform int u_use_norm;
 uniform int u_use_emit;
 uniform int u_use_mr;
 uniform int u_is_set;
-uniform sampler2DShadow u_shadow_map;
+uniform sampler2D u_shadow_map;
 uniform sampler2D u_albedo_tex;
 uniform sampler2D u_norm_tex;
 uniform sampler2D u_emit_tex;
@@ -873,18 +1293,70 @@ uniform vec3 u_sun_col;
 uniform float u_sun_int;
 uniform vec3 u_amb_sky;
 uniform vec3 u_amb_gnd;
+uniform int u_use_sh;
+uniform float u_sh_blend;
+uniform float u_sh_scale;
+uniform vec3 u_sh[9];
 uniform vec3 u_haze_col;
+
+vec3 eval_sh_diffuse(vec3 n) {
+    float x = n.x, y = n.y, z = n.z;
+    // Ramamoorthi & Hanrahan L2 cosine-convolved irradiance / PI with 0.88 L2 ringing window
+    const float A0 = 1.00000000;
+    const float A1 = 0.66666667;
+    const float A2 = 0.22000000;
+    vec3 c = u_sh[0] * (0.28209479 * A0);
+    c += u_sh[1] * (0.48860251 * y * A1);
+    c += u_sh[2] * (0.48860251 * z * A1);
+    c += u_sh[3] * (0.48860251 * x * A1);
+    c += u_sh[4] * (1.09254843 * x * y * A2);
+    c += u_sh[5] * (1.09254843 * y * z * A2);
+    c += u_sh[6] * (0.31539157 * (3.0 * z * z - 1.0) * A2);
+    c += u_sh[7] * (1.09254843 * x * z * A2);
+    c += u_sh[8] * (0.54627422 * (x * x - y * y) * A2);
+    return max(c, vec3(0.0));
+}
+
+vec3 eval_sh_env(vec3 d) {
+    float x = d.x, y = d.y, z = d.z;
+    const float B0 = 1.00;
+    const float B1 = 0.78;
+    const float B2 = 0.45;
+    vec3 c = u_sh[0] * (0.28209479 * B0);
+    c += u_sh[1] * (0.48860251 * y * B1);
+    c += u_sh[2] * (0.48860251 * z * B1);
+    c += u_sh[3] * (0.48860251 * x * B1);
+    c += u_sh[4] * (1.09254843 * x * y * B2);
+    c += u_sh[5] * (1.09254843 * y * z * B2);
+    c += u_sh[6] * (0.31539157 * (3.0 * z * z - 1.0) * B2);
+    c += u_sh[7] * (1.09254843 * x * z * B2);
+    c += u_sh[8] * (0.54627422 * (x * x - y * y) * B2);
+    return max(c, vec3(0.0));
+}
+uniform float u_stud_str;
+uniform vec3 u_fog_params;
 uniform vec3 u_hero_rim_col;
 uniform float u_hero_rim_str;
 uniform vec3 u_hero_rim_dir;
 
 uniform int u_n_lights;
+uniform int u_n_static_lights;
 uniform vec3 u_lpos[12];
 uniform vec3 u_lcol[12];
 uniform float u_lpow[12];
 uniform int u_n_pt_sh;
 uniform mat4 u_pt_vp[24];
-uniform sampler2DShadow u_pt_shadow_atlas;
+uniform sampler2D u_pt_shadow_atlas;
+
+uniform float u_jitter_seed;
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p + vec2(u_jitter_seed * 17.31, u_jitter_seed * 29.73), vec2(0.06711056, 0.00583715))));
+}
+
+float _lin_pt_depth(float z_ndc) {
+    // Matches pt_proj_90 = mat4_perspective(90.0, 1.0, 0.22, 42.0)
+    return (0.22 * 42.0) / max(0.001, 42.0 - z_ndc * (42.0 - 0.22));
+}
 
 float calc_point_shadow(int li, vec3 wp, vec3 N, vec3 lp) {
     vec3 d = wp - lp;
@@ -901,16 +1373,40 @@ float calc_point_shadow(int li, vec3 wp, vec3 N, vec3 lp) {
     if (clip.w <= 0.001) return 1.0;
     vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
     if (proj.z >= 1.0) return 1.0;
-    vec2 pxy = clamp(proj.xy, vec2(0.008), vec2(0.992));
-    vec2 uv_base = vec2((float(face) + pxy.x) / 6.0, (float(li) + pxy.y) / 4.0);
-    vec2 texel = vec2(1.0 / 2304.0, 1.0 / 1536.0) * 1.35;
+    // v5.2 PCSS: Contact-hardening omni point-light shadows (blocker search + variable-radius 12-tap IGN-TAA Poisson)
+    float ang = ign(gl_FragCoord.xy + vec2(float(li) * 17.0 + u_jitter_seed * 13.7, u_jitter_seed * 29.3)) * 6.2831853;
+    float ca = cos(ang), sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
+    vec2 disk12[12] = vec2[12](
+        vec2(-0.707,  0.707), vec2( 0.707,  0.707), vec2(-0.707, -0.707), vec2( 0.707, -0.707),
+        vec2(-0.35,   0.12),  vec2( 0.38,  -0.18),  vec2( 0.14,   0.42),  vec2(-0.18,  -0.44),
+        vec2( 0.92,   0.18),  vec2(-0.91,  -0.21),  vec2( 0.19,  -0.93),  vec2(-0.22,   0.91)
+    );
     float bias = 0.0018;
+    float z_ref = proj.z - bias;
+    float search_r = 3.2 / 384.0;
+    float blk_sum = 0.0;
+    float blk_cnt = 0.0;
+    for (int i = 0; i < 8; i++) {
+        vec2 pxy = clamp(proj.xy + (rot * disk12[i]) * search_r, vec2(0.004), vec2(0.996));
+        vec2 uv_s = vec2((float(face) + pxy.x) / 6.0, (float(li) + pxy.y) / 4.0);
+        float d_occ = texture(u_pt_shadow_atlas, uv_s).r;
+        if (d_occ < z_ref) {
+            blk_sum += _lin_pt_depth(d_occ);
+            blk_cnt += 1.0;
+        }
+    }
+    if (blk_cnt < 0.5) return 1.0;
+    float z_rec = _lin_pt_depth(proj.z);
+    float avg_blk = blk_sum / blk_cnt;
+    float pen = clamp(16.0 * max(0.0, z_rec - avg_blk) / max(avg_blk, 0.25), 0.70, 4.8);
     float s = 0.0;
-    s += texture(u_pt_shadow_atlas, vec3(uv_base + vec2(-texel.x, -texel.y), proj.z - bias));
-    s += texture(u_pt_shadow_atlas, vec3(uv_base + vec2( texel.x, -texel.y), proj.z - bias));
-    s += texture(u_pt_shadow_atlas, vec3(uv_base + vec2(-texel.x,  texel.y), proj.z - bias));
-    s += texture(u_pt_shadow_atlas, vec3(uv_base + vec2( texel.x,  texel.y), proj.z - bias));
-    return s * 0.25;
+    for (int i = 0; i < 12; i++) {
+        vec2 pxy = clamp(proj.xy + (rot * disk12[i]) * (pen / 384.0), vec2(0.004), vec2(0.996));
+        vec2 uv_s = vec2((float(face) + pxy.x) / 6.0, (float(li) + pxy.y) / 4.0);
+        s += (texture(u_pt_shadow_atlas, uv_s).r >= z_ref) ? 1.0 : 0.0;
+    }
+    return s / 12.0;
 }
 
 const float PI = 3.14159265;
@@ -919,16 +1415,34 @@ float calc_shadow(vec4 lp, vec3 N, vec3 L) {
     vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
     if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) return 1.0;
     float bias = max(0.00035, 0.0010 * (1.0 - max(dot(N, L), 0.0)));
+    float z_ref = proj.z - bias;
     vec2 texel = vec2(1.0 / 2048.0);
+    // v5.2 PCSS: Contact-hardening sun shadows (8-tap blocker search + variable-radius 16-tap IGN-TAA Poisson)
+    float ang = ign(gl_FragCoord.xy + vec2(u_jitter_seed * 19.1, u_jitter_seed * 37.3)) * 6.2831853;
+    float ca = cos(ang), sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
     vec2 poisson[16] = vec2[16](
         vec2(-0.94, -0.39), vec2( 0.94, -0.76), vec2(-0.09, -0.92), vec2( 0.34,  0.29),
         vec2(-0.91,  0.45), vec2(-0.81, -0.87), vec2(-0.38, -0.27), vec2( 0.97,  0.75),
         vec2( 0.44, -0.97), vec2( 0.53,  0.04), vec2(-0.65,  0.19), vec2( 0.19,  0.86),
         vec2(-0.24,  0.54), vec2( 0.72, -0.31), vec2(-0.49,  0.84), vec2( 0.12, -0.45)
     );
+    float blk_sum = 0.0;
+    float blk_cnt = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float d_occ = texture(u_shadow_map, proj.xy + (rot * poisson[i]) * texel * 5.5).r;
+        if (d_occ < z_ref) {
+            blk_sum += d_occ;
+            blk_cnt += 1.0;
+        }
+    }
+    if (blk_cnt < 0.5) return 1.0;
+    float avg_blk = blk_sum / blk_cnt;
+    float pen = clamp((proj.z - avg_blk) * 160.0, 0.75, 7.5);
     float s = 0.0;
     for (int i = 0; i < 16; i++) {
-        s += texture(u_shadow_map, vec3(proj.xy + poisson[i] * texel * 2.2, proj.z - bias));
+        vec2 off = (rot * poisson[i]) * texel * pen;
+        s += (texture(u_shadow_map, proj.xy + off).r >= z_ref) ? 1.0 : 0.0;
     }
     return s / 16.0;
 }
@@ -988,13 +1502,13 @@ void main() {
 
     // Subtle classic 1-stud Roblox circular shade on upward-facing set surfaces
     // v2.8.9: Use dr*dr instead of pow(negative, 2.0) — pow(neg, 2.0) is UB/NaN on NVIDIA GPUs!
-    if (u_is_set == 1 && N.z > 0.92) {
+    if (u_stud_str > 0.01 && u_is_set == 1 && N.z > 0.92) {
         vec2 cell = fract(v_world.xy) - 0.5;
         float r = length(cell);
         float stud = smoothstep(0.30, 0.26, r);
         float dr = (r - 0.285) / 0.028;
         float ring = exp(-(dr * dr));
-        albedo *= clamp(1.0 + 0.04 * stud - 0.10 * ring, 0.84, 1.06);
+        albedo *= mix(1.0, clamp(1.0 + 0.04 * stud - 0.10 * ring, 0.84, 1.06), u_stud_str);
     }
 
     vec3 emission = u_emit_col;
@@ -1010,44 +1524,94 @@ void main() {
         rough = clamp(rough * mr.g, 0.06, 1.0);
         metal = clamp(metal * mr.b, 0.0, 1.0);
     }
-    // Soften overly glossy non-metallic Roblox fabrics/wood to match EEVEE Principled BSDF matte feel
+    // v4.1: Matte Roblox fabric/beanie/hair/character floor (kills wet plastic specular streaks)
+    float max_alb_pre = max(albedo.r, max(albedo.g, albedo.b));
     if (metal < 0.15) {
         rough = clamp(mix(rough, 0.66, 0.22), 0.24, 1.0);
+        if (u_is_set >= 2) {
+            float dark_mat = 1.0 - smoothstep(0.05, 0.18, max_alb_pre);
+            rough = max(rough, mix(0.58, 0.82, dark_mat));
+        }
     }
 
     float sh = calc_shadow(v_light_pos, N, Ls);
     vec3 direct = ggx_direct(N, V, Ls, u_sun_col * u_sun_int, albedo, rough, metal) * sh;
 
     vec3 gi_bounce = vec3(0.0);
+    float pt_sh_num = 0.0;
+    float pt_sh_den = 0.0;
     for (int i = 0; i < 12; i++) {
         if (i >= u_n_lights) break;
         vec3 lv = u_lpos[i] - v_world;
         float d2 = dot(lv, lv) + 2.8;
         vec3 L = normalize(lv);
         float psh = (i < u_n_pt_sh) ? calc_point_shadow(i, v_world, N, u_lpos[i]) : 1.0;
-        vec3 rad = u_lcol[i] * (u_lpow[i] / d2);
+        // v4.5: Flag dynamic hero fill off set backdrops (0.14x) & soften on head (0.52x) so beanie-brim shadows stay sculpted
+        float l_set_mask = (i >= u_n_static_lights && u_is_set == 1) ? 0.14 : ((i >= u_n_static_lights && u_is_set == 3) ? 0.52 : 1.0);
+        vec3 rad = u_lcol[i] * (u_lpow[i] / d2) * l_set_mask;
         direct += ggx_direct(N, V, L, rad, albedo, rough, metal) * psh;
+        if (i < u_n_pt_sh) {
+            float lw = (u_lpow[i] / d2) * max(dot(N, L), 0.15);
+            pt_sh_num += psh * lw;
+            pt_sh_den += lw;
+        }
         // Shadow-modulated soft bounce GI (prevents unshadowed orange bleed through shelves/torso!)
         float wrap = clamp((dot(N, L) + 0.45) / 1.45, 0.0, 1.0);
-        gi_bounce += albedo * rad * (0.032 * wrap + 0.012) * mix(0.22, 1.0, psh);
+        gi_bounce += albedo * rad * (0.032 * wrap + 0.012) * mix(0.18, 1.0, psh);
     }
 
+    float pt_vis = (pt_sh_den > 1e-4) ? (pt_sh_num / pt_sh_den) : 1.0;
+    float sun_w = clamp(u_sun_int * 1.4, 0.0, 1.0);
+    float combined_vis = mix(pt_vis, min(sh, pt_vis * 0.5 + 0.5), sun_w);
+    // v4.5: Real EEVEE shadow depth on hero face (0.46 floor under beanie brim & chin) and grounded cloth/set shadows
+    float sh_amb_floor = (u_is_set == 3) ? 0.46 : ((u_is_set == 2) ? 0.54 : 0.50);
+
     float hemi = N.z * 0.5 + 0.5;
-    vec3 amb = albedo * mix(u_amb_gnd, u_amb_sky, hemi) + gi_bounce;
+    vec3 amb_hemi = mix(u_amb_gnd, u_amb_sky, hemi);
+    float _hemi_lum = max(dot(amb_hemi, vec3(0.2126, 0.7152, 0.0722)), 0.004);
+    float _sh_dc_lum = max(dot(max(u_sh[0] * 0.28209479, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.004);
+    float _sh_norm = clamp(_hemi_lum / _sh_dc_lum, 0.08, 1.25) * u_sh_scale;
+    vec3 sh_diff = (u_use_sh == 1) ? (eval_sh_diffuse(N) * _sh_norm) : amb_hemi;
+    vec3 amb_env = (u_use_sh == 1) ? mix(amb_hemi, sh_diff, u_sh_blend) : amb_hemi;
+    float gi_w = (u_use_sh == 1) ? mix(1.0, 0.72, u_sh_blend) : 1.0;
+    vec3 amb = albedo * amb_env * mix(sh_amb_floor, 1.0, combined_vis) + gi_bounce * gi_w;
     // Add gentle sun sky-bounce into shadowed areas so dark wood & clothes never crush to black
     // Modulate sun bounce & grazing rim by shadow factor so occluded waist/hip seams & armpits stay grounded
-    amb += albedo * u_sun_col * u_sun_int * (0.06 + 0.05 * hemi) * mix(0.35, 1.0, sh);
+    amb += albedo * u_sun_col * u_sun_int * (0.042 + 0.038 * hemi) * mix(0.28, 1.0, sh);
     float ndv = clamp(dot(N, V), 0.001, 1.0);
     float fres = pow(max(1.0 - ndv, 0.0), 4.0);
-    // Hemisphere IBL specular reflection (matches EEVEE World Sky reflection on sleeve bevels, CD bezel, jeans & beanie)
+    // Hemisphere / L2 SH IBL specular reflection (v4.1: physical dielectric F0=0.04, no wet-plastic 1.55x boost)
     vec3 R = reflect(-V, N);
     float r_hemi = smoothstep(-0.20, 0.85, R.z);
-    vec3 env_col = mix(u_amb_gnd * 0.52, u_amb_sky * 1.75, r_hemi);
+    vec3 env_hemi = mix(u_amb_gnd * 0.52, u_amb_sky * 1.25, r_hemi);
+    vec3 env_col = (u_use_sh == 1) ? mix(env_hemi, eval_sh_env(R) * _sh_norm, u_sh_blend) : env_hemi;
     vec3 F0_ibl = mix(vec3(0.04), albedo, metal);
     vec3 F_ibl = F0_ibl + (max(vec3(1.0 - rough), F0_ibl) - F0_ibl) * pow(max(1.0 - ndv, 0.0), 5.0);
     float smoothness = clamp(1.0 - rough, 0.0, 1.0);
-    float spec_atten = smoothness * smoothness * 1.55;
+    float spec_atten = smoothness * smoothness * mix(0.42, 1.15, metal);
     vec3 env_spec = env_col * F_ibl * spec_atten * mix(0.45, 1.0, sh);
+    if (u_is_set == 1 && metal < 0.15 && smoothness > 0.32) {
+        // v4.9: Physical EEVEE studio-world dielectric sheen on smooth dark furniture/hardware (pc_tower rough=0.38, desk rough=0.55)
+        float studio_sm = smoothstep(0.32, 0.65, smoothness);
+        vec3 studio_env = max(env_col, vec3(0.28, 0.29, 0.31));
+        env_spec += studio_env * F_ibl * (0.48 * studio_sm * smoothness) * mix(0.55, 1.0, combined_vis);
+    }
+    // v4.5: Avatar-only ambient-tinted knit/cloth readability (zero constant grey offset; keeps beanie cables readable in dark rooms)
+    if (u_is_set == 2) {
+        float max_alb = max(albedo.r, max(albedo.g, albedo.b));
+        float dark_cloth = (1.0 - smoothstep(0.04, 0.22, max_alb)) * (1.0 - metal) * smoothstep(0.48, 0.82, rough);
+        vec3 cloth_hemi = mix(u_amb_gnd * 0.50, u_amb_sky * 0.90, hemi);
+        vec3 cloth_env = (u_use_sh == 1) ? mix(cloth_hemi, sh_diff * 0.85, u_sh_blend) : cloth_hemi;
+        amb += (cloth_env * 0.058) * dark_cloth * mix(0.30, 1.0, combined_vis);
+    }
+
+    // v4.2: Tamed Twilight Sky-Dome Grazing Bounce on upward-facing set floors (keeps neon_balcony floor deep purple-violet)
+    if (u_is_set == 1 && N.z > 0.85) {
+        float fl_fres = pow(max(1.0 - ndv, 0.0), 2.8);
+        vec3 sky_floor_bounce = mix(u_amb_sky, u_haze_col, 0.35) * (0.035 + 0.11 * fl_fres) * mix(0.40, 1.0, combined_vis);
+        env_spec += sky_floor_bounce * (0.30 + 0.70 * smoothness);
+    }
+
     vec3 rim = mix(albedo, vec3(1.0), 0.25) * u_sun_col * u_sun_int * fres * 0.04 * mix(0.25, 1.0, sh) + env_spec;
 
     // v2.9.2: Room-Lamp-Matched Tight Avatar Rim + Natural Bevel Catchlights + Warm Skin SSS Wrap
@@ -1060,26 +1624,35 @@ void main() {
         float rim_top_m = smoothstep(0.35, 0.92, N.z) * 0.30;
         float rim_mask = clamp(rim_dir_m + rim_top_m, 0.0, 1.0);
         float head_damp = (u_is_set == 3) ? 0.40 : 1.0;
-        vec3 hero_rim = u_hero_rim_col * u_hero_rim_str * rim_fres * rim_mask * head_damp * mix(0.65, 1.0, sh);
+        vec3 hero_rim = u_hero_rim_col * u_hero_rim_str * rim_fres * rim_mask * head_damp * mix(0.65, 1.0, sh) * 0.28;
         rim += hero_rim;
 
         if (u_is_set == 2) {
-            // Subtle room-matched bevel catchlight (keeps charcoal beanies matte & avoids blue cast in warm rooms)
-            float bevel_fres = pow(max(1.0 - ndv, 0.0), 3.8);
+            // v4.1: Tamed bevel catchlight (zero white plastic edge glare on dark hoodie/beanie/hair)
+            float bevel_fres = pow(max(1.0 - ndv, 0.0), 4.0);
             float top_bevel = smoothstep(-0.05, 0.85, R.z);
-            vec3 bevel_tint = mix(u_hero_rim_col * 0.78, u_amb_sky * 1.10, 0.20);
-            rim += bevel_tint * (0.075 * bevel_fres + 0.022 * top_bevel * pow(max(1.0 - ndv, 0.0), 1.8)) * mix(0.45, 1.0, sh);
+            vec3 bevel_tint = mix(u_hero_rim_col * 0.65, u_amb_sky * 0.85, 0.25);
+            rim += bevel_tint * (0.018 * bevel_fres + 0.006 * top_bevel * pow(max(1.0 - ndv, 0.0), 2.0)) * mix(0.45, 1.0, sh);
+            // v4.2: Cool-room-gated warm skin chroma preservation on hands/skin parts (never over-oranges pink_sunset/daylight)
+            float cool_room = smoothstep(0.008, 0.14, u_amb_sky.b - u_amb_sky.r);
+            float is_skin_body = smoothstep(0.08, 0.22, albedo.r - albedo.b) * smoothstep(0.22, 0.45, albedo.r) * (1.0 - metal);
+            if (is_skin_body > 0.01 && cool_room > 0.01) {
+                amb = mix(amb, amb * vec3(1.16, 0.97, 0.84) + albedo * vec3(0.018, 0.010, 0.006), is_skin_body * cool_room * 0.48);
+            }
         } else {
-            // Subtle warm subsurface wrap across head shadow terminator (creamy Blender Principled face look)
+            // v4.5: Shadow-preserving warm Principled SSS on avatar head (zero flat additive shadow fill -> preserves beanie-brim depth)
+            float cool_room = smoothstep(0.008, 0.14, u_amb_sky.b - u_amb_sky.r);
             float ndl_s = dot(N, Ls);
-            float sss_wrap = clamp((ndl_s + 0.55) / 1.55, 0.0, 1.0) * (1.0 - clamp(ndl_s, 0.0, 1.0));
-            amb += albedo * vec3(1.0, 0.72, 0.58) * u_sun_col * u_sun_int * sss_wrap * 0.14;
+            float sss_wrap = clamp((ndl_s + 0.50) / 1.50, 0.0, 1.0) * (1.0 - clamp(ndl_s, 0.0, 1.0));
+            float warm_w = mix(0.18, 0.52, cool_room);
+            amb = mix(amb, amb * vec3(1.26, 0.95, 0.72), warm_w);
+            amb += albedo * vec3(1.0, 0.68, 0.48) * u_sun_col * u_sun_int * sss_wrap * 0.10 * mix(0.25, 1.0, combined_vis);
         }
     }
 
     vec3 lit = amb + direct + rim + emission;
     float dist = length(u_cam_pos - v_world);
-    float fog = clamp((dist - 22.0) / 68.0, 0.0, 0.42);
+    float fog = clamp((dist - u_fog_params.x) / max(u_fog_params.y, 1.0), 0.0, u_fog_params.z);
     lit = mix(lit, u_haze_col, fog);
     if (any(isnan(lit)) || any(isinf(lit))) lit = vec3(0.0);
     lit = clamp(lit, vec3(0.0), vec3(64.0));
@@ -1122,10 +1695,10 @@ vec3 sample_t(vec2 uv) {
     c = clamp(c, vec3(0.0), vec3(64.0));
     if (u_threshold == 1) {
         float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        // v2.8.6: Soft misty white-biased EEVEE glare around CD border & highlights (no neon cyan bleed)
-        float knee = smoothstep(0.54, 1.12, l);
-        vec3 glare_col = mix(c, vec3(l), 0.38);
-        return glare_col * knee * max(0.0, l - 0.50) * 1.45;
+        // v4.5: Physical EEVEE HDR bloom threshold (0.85+ luma only -> stops CD & screen blowout)
+        float knee = smoothstep(0.85, 1.45, l);
+        vec3 glare_col = mix(c, vec3(l), 0.14);
+        return glare_col * knee * max(0.0, l - 0.80) * 1.15;
     }
     return c;
 }
@@ -1152,13 +1725,158 @@ void main() {
     sum += texture(u_tex, v_uv + vec2(u_halfpixel.x, -u_halfpixel.y)).rgb * 2.0;
     sum += texture(u_tex, v_uv + vec2(0.0, -u_halfpixel.y * 2.0)).rgb;
     sum += texture(u_tex, v_uv + vec2(-u_halfpixel.x, -u_halfpixel.y)).rgb * 2.0;
-    vec3 out_b = sum / 12.0;
+    vec3 out_b = (sum / 12.0) * 0.52;
     if (any(isnan(out_b)) || any(isinf(out_b))) out_b = vec3(0.0);
     f_color = vec4(clamp(out_b, vec3(0.0), vec3(64.0)), 1.0);
 }
 """
 
-# Linear HDR -> Always-On Range-Checked SSAO -> Bokeh DoF -> Bloom -> AgX/ACES Filmic Tone Mapping -> sRGB Grade + Vignette
+
+# v5.4: Half-Res Shadow-Mapped Volumetric Light Beams (omni point-light cones + directional sun shafts)
+VOLUMETRIC_FS = """
+#version 330
+in vec2 v_uv;
+out vec4 f_color;
+uniform sampler2D u_depth;
+uniform sampler2D u_shadow_map;
+uniform sampler2D u_pt_shadow_atlas;
+uniform mat4 u_inv_vp;
+uniform mat4 u_light_vp;
+uniform vec3 u_cam_pos;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_col;
+uniform float u_sun_int;
+uniform int u_n_pt_sh;
+uniform int u_n_static_lights;
+uniform vec3 u_lpos[12];
+uniform vec3 u_lcol[12];
+uniform float u_lpow[12];
+uniform mat4 u_pt_vp[24];
+uniform float u_vol_density;
+uniform float u_jitter_seed;
+
+vec3 _vol_world_from_uv(vec2 uv, float depth_raw) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth_raw * 2.0 - 1.0, 1.0);
+    vec4 wp = u_inv_vp * clip;
+    return wp.xyz / max(abs(wp.w), 1e-5);
+}
+
+float _hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+float _vol_ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p + vec2(u_jitter_seed * 17.31, u_jitter_seed * 29.73), vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    float raw_d = texture(u_depth, v_uv).r;
+    vec3 wp_end = _vol_world_from_uv(v_uv, raw_d);
+    vec3 ray_v = wp_end - u_cam_pos;
+    float scene_dist = length(ray_v);
+    vec3 ray_dir = ray_v / max(scene_dist, 1e-5);
+    float march_dist = (raw_d >= 0.9999) ? 24.0 : min(scene_dist, 24.0);
+    const int STEPS = 16;
+    float step_len = march_dist / float(STEPS);
+    float jit = _vol_ign(gl_FragCoord.xy);
+    int n_vol_pt = min(min(u_n_pt_sh, u_n_static_lights), 4);
+    vec3 sdir = (length(u_sun_dir) > 1e-5) ? normalize(u_sun_dir) : vec3(0.0, 0.0, 1.0);
+    float s_phase = _hg_phase(dot(ray_dir, -sdir), 0.68);
+    vec3 vol = vec3(0.0);
+
+    for (int s = 0; s < STEPS; s++) {
+        float t = (float(s) + jit) * step_len;
+        vec3 p = u_cam_pos + ray_dir * t;
+        float near_fade = smoothstep(0.65, 2.2, t);
+        if (near_fade <= 0.001) continue;
+        float h_dens = exp(-max(p.z - 2.0, 0.0) * 0.08);
+
+        for (int li = 0; li < 4; li++) {
+            if (li >= n_vol_pt) break;
+            vec3 lv = p - u_lpos[li];
+            float d2 = dot(lv, lv);
+            if (d2 > 225.0) continue;
+            vec3 ad = abs(lv);
+            int face = 0;
+            if (ad.x >= ad.y && ad.x >= ad.z) {
+                face = (lv.x >= 0.0) ? 0 : 1;
+            } else if (ad.y >= ad.x && ad.y >= ad.z) {
+                face = (lv.y >= 0.0) ? 2 : 3;
+            } else {
+                face = (lv.z >= 0.0) ? 4 : 5;
+            }
+            vec4 clip = u_pt_vp[li * 6 + face] * vec4(p, 1.0);
+            if (clip.w <= 0.001) continue;
+            vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
+            if (proj.z >= 1.0) continue;
+            vec2 pxy = clamp(proj.xy, vec2(0.004), vec2(0.996));
+            vec2 uv_s = vec2((float(face) + pxy.x) / 6.0, (float(li) + pxy.y) / 4.0);
+            float vis = (texture(u_pt_shadow_atlas, uv_s).r >= proj.z - 0.0025) ? 1.0 : 0.0;
+            if (vis > 0.5) {
+                vec3 ldir = lv / max(sqrt(d2), 1e-4);
+                float phase = _hg_phase(dot(ray_dir, ldir), 0.58);
+                float cone = 0.55 + 0.45 * smoothstep(-0.25, 0.75, -ldir.z);
+                float att = u_lpow[li] / (d2 + 1.6);
+                vol += u_lcol[li] * att * phase * cone * h_dens * near_fade * step_len * 0.055;
+            }
+        }
+
+        if (u_sun_int > 0.08) {
+            vec4 sclip = u_light_vp * vec4(p, 1.0);
+            if (sclip.w > 0.001) {
+                vec3 sproj = sclip.xyz / sclip.w * 0.5 + 0.5;
+                if (sproj.z <= 1.0 && sproj.x >= 0.0 && sproj.x <= 1.0 && sproj.y >= 0.0 && sproj.y <= 1.0) {
+                    float svis = (texture(u_shadow_map, sproj.xy).r >= sproj.z - 0.0012) ? 1.0 : 0.0;
+                    vol += u_sun_col * u_sun_int * svis * s_phase * h_dens * near_fade * step_len * 0.042;
+                }
+            }
+        }
+    }
+
+    vol *= u_vol_density;
+    if (any(isnan(vol)) || any(isinf(vol))) vol = vec3(0.0);
+    f_color = vec4(clamp(vol, vec3(0.0), vec3(2.5)), 1.0);
+}
+"""
+
+# Depth-aware separable 5-tap bilateral denoise (smooths IGN ray-march dither without bleeding over character edges)
+VOL_DENOISE_FS = """
+#version 330
+in vec2 v_uv;
+out vec4 f_color;
+uniform sampler2D u_vol_tex;
+uniform sampler2D u_depth;
+uniform vec2 u_dir;
+
+float _dn_lin_depth(float d) {
+    float z = d * 2.0 - 1.0;
+    return (2.0 * 0.1 * 5000.0) / (5000.0 + 0.1 - z * (5000.0 - 0.1));
+}
+
+void main() {
+    float d0 = _dn_lin_depth(texture(u_depth, v_uv).r);
+    float d_scale = max(0.35, d0 * 0.08);
+    float wts[3] = float[3](0.28, 0.22, 0.14);
+    vec3 acc = texture(u_vol_tex, v_uv).rgb * wts[0];
+    float wsum = wts[0];
+    for (int i = 1; i <= 2; i++) {
+        for (int s = -1; s <= 1; s += 2) {
+            vec2 uv_t = clamp(v_uv + u_dir * float(i * s), vec2(0.001), vec2(0.999));
+            float dt = _dn_lin_depth(texture(u_depth, uv_t).r);
+            float w = wts[i] * exp(-abs(dt - d0) / d_scale);
+            acc += texture(u_vol_tex, uv_t).rgb * w;
+            wsum += w;
+        }
+    }
+    vec3 out_v = acc / max(wsum, 1e-4);
+    if (any(isnan(out_v)) || any(isinf(out_v))) out_v = vec3(0.0);
+    f_color = vec4(clamp(out_v, vec3(0.0), vec3(2.5)), 1.0);
+}
+"""
+
+# Linear HDR -> Always-On Range-Checked SSAO -> Bokeh DoF -> Volumetric Beams -> Bloom -> AgX/ACES Filmic Tone Mapping -> sRGB Grade + Vignette
 FINAL_COMP_FS = """
 #version 330
 in vec2 v_uv;
@@ -1166,6 +1884,8 @@ out vec4 f_color;
 uniform sampler2D u_scene;
 uniform sampler2D u_depth;
 uniform sampler2D u_bloom;
+uniform sampler2D u_vol;
+uniform float u_vol_str;
 uniform float u_bloom_str;
 uniform float u_focus_dist;
 uniform float u_dof_strength;
@@ -1181,6 +1901,10 @@ uniform mat4 u_inv_vp;
 uniform vec3 u_cam_pos;
 uniform vec2 u_sun_uv;
 uniform float u_godrays_str;
+uniform vec3 u_sky_top;
+uniform vec3 u_sky_bot;
+uniform float u_ssgi_str;
+uniform vec3 u_sun_dir;
 
 vec3 world_from_uv(vec2 uv, float depth_raw) {
     vec4 clip = vec4(uv * 2.0 - 1.0, depth_raw * 2.0 - 1.0, 1.0);
@@ -1263,6 +1987,7 @@ void main() {
     float d0 = lin_depth(raw_d0);
     float ao = 1.0;
     vec3 ssr_col = vec3(0.0);
+    vec3 ssgi_col = vec3(0.0);
     vec2 dirs[12] = vec2[12](
         vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0),
         vec2(0.707, 0.707), vec2(-0.707, 0.707), vec2(0.707, -0.707), vec2(-0.707, -0.707),
@@ -1298,15 +2023,70 @@ void main() {
                 occ_wide += nd2 * (1.0 - smoothstep(0.55, 1.25, dist2));
             }
         }
-        ao = clamp(1.0 - (occ_tight / 6.0) * 0.62 - (occ_wide / 6.0) * 0.42, 0.36, 1.0);
+        ao = clamp(1.0 - (occ_tight / 6.0) * 0.92 - (occ_wide / 6.0) * 0.66, 0.22, 1.0);
+        // v3.5: 6-step Screen-Space Contact Shadows along u_sun_dir (micro shadows under shoes, chin, railing, held props)
+        if (d0 < 35.0) {
+            vec3 cs_dir = (length(u_sun_dir) > 1e-5) ? normalize(u_sun_dir) : vec3(0.0, 0.0, 1.0);
+            float cs_occ = 0.0;
+            float cs_jitter = 0.5 + 0.5 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            for (int ci = 1; ci <= 6; ci++) {
+                float step_t = (float(ci) - 0.35 + 0.35 * cs_jitter) * 0.11;
+                vec3 p_cs = wp0 + cs_dir * step_t + N * 0.025;
+                vec4 clip_cs = u_vp * vec4(p_cs, 1.0);
+                if (clip_cs.w <= 0.05) break;
+                vec2 uv_cs = clip_cs.xy / clip_cs.w * 0.5 + 0.5;
+                if (uv_cs.x < 0.01 || uv_cs.x > 0.99 || uv_cs.y < 0.01 || uv_cs.y > 0.99) break;
+                float d_scene = lin_depth(texture(u_depth, uv_cs).r);
+                float d_ray = clip_cs.w;
+                float delta = d_ray - d_scene;
+                if (delta > 0.045 && delta < 0.55) {
+                    cs_occ = max(cs_occ, 1.0 - smoothstep(0.32, 0.55, delta));
+                }
+            }
+            ao *= (1.0 - 0.42 * cs_occ);
+        }
 
-        // 16-step Screen-Space Reflections (SSR) gated by grazing Fresnel
+        // v3.1: 8-Ray IGN-Rotated Screen-Space Global Illumination (real colored wall/floor/emissive bounce!)
+        if (u_ssgi_str > 0.005 && d0 < 75.0) {
+            float gi_ang0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+            vec3 gi_acc = vec3(0.0);
+            float gi_w = 0.0;
+            for (int gi = 0; gi < 8; gi++) {
+                float a_g = gi_ang0 + float(gi) * 2.39996323;
+                float rad_px = (14.0 + float(gi) * 5.2) * r_scale;
+                vec2 guv = v_uv + vec2(cos(a_g), sin(a_g)) * u_texel * rad_px;
+                if (guv.x < 0.01 || guv.x > 0.99 || guv.y < 0.01 || guv.y > 0.99) continue;
+                float g_raw = texture(u_depth, guv).r;
+                if (g_raw >= 0.999) continue;
+                vec3 ws_g = world_from_uv(guv, g_raw);
+                vec3 vg = ws_g - wp0;
+                float dist_g = length(vg);
+                if (dist_g > 0.14 && dist_g < 4.8) {
+                    float nd_g = max(dot(N, vg / dist_g) - 0.05, 0.0);
+                    float fall = 1.0 - smoothstep(1.1, 4.8, dist_g);
+                    float w_g = nd_g * fall;
+                    if (w_g > 0.01) {
+                        vec3 sc_g = texture(u_scene, guv).rgb;
+                        if (any(isnan(sc_g)) || any(isinf(sc_g))) sc_g = vec3(0.0);
+                        sc_g = clamp(sc_g, vec3(0.0), vec3(3.5));
+                        gi_acc += sc_g * w_g;
+                        gi_w += w_g;
+                    }
+                }
+            }
+            if (gi_w > 0.01) {
+                ssgi_col = (gi_acc / max(gi_w, 1.0)) * u_ssgi_str * min(gi_w * 0.55, 1.0);
+            }
+        }
+
+        // 16-step Screen-Space Reflections (SSR) + Analytical Off-Screen Environment Probe Fallback
         float ndv = clamp(dot(N, V), 0.001, 1.0);
         float ssr_fres = 0.03 + 0.97 * pow(max(1.0 - ndv, 0.0), 4.0);
         if (d0 < 60.0 && ssr_fres > 0.045) {
             vec3 R = reflect(-V, N);
             float step_len = 0.14;
             vec3 p_ray = wp0 + N * 0.03 + R * 0.08;
+            float hit_fade = 0.0;
             for (int st = 0; st < 16; st++) {
                 p_ray += R * step_len;
                 step_len *= 1.12;
@@ -1320,16 +2100,24 @@ void main() {
                 float dz = ray_z - buf_z;
                 if (dz > 0.02 && dz < 0.42) {
                     vec2 edge = smoothstep(vec2(0.01), vec2(0.10), suv) * smoothstep(vec2(0.01), vec2(0.10), 1.0 - suv);
-                    float fade = edge.x * edge.y * (1.0 - float(st) / 16.0);
+                    hit_fade = edge.x * edge.y * (1.0 - float(st) / 16.0);
                     vec3 hit = min(texture(u_scene, suv).rgb, vec3(2.2));
-                    ssr_col = hit * ssr_fres * 0.36 * fade;
+                    ssr_col = hit * ssr_fres * 0.36 * hit_fade;
                     break;
                 }
+            }
+            // Off-screen reflection probe fallback so glossy edges never clip at screen borders
+            float miss = 1.0 - clamp(hit_fade, 0.0, 1.0);
+            if (miss > 0.02) {
+                vec3 env_probe = mix(u_sky_bot * 0.48, u_sky_top * 1.10, smoothstep(-0.15, 0.85, R.z));
+                ssr_col += env_probe * ssr_fres * 0.16 * miss;
             }
         }
     }
 
-    vec3 base = texture(u_scene, v_uv).rgb + ssr_col;
+    vec3 raw_scene = texture(u_scene, v_uv).rgb;
+    vec3 surf_tint = clamp(raw_scene / max(max(raw_scene.r, max(raw_scene.g, raw_scene.b)), 0.38), vec3(0.22), vec3(1.0));
+    vec3 base = raw_scene + ssgi_col * surf_tint + ssr_col;
     if (u_dof_strength > 0.05) {
         // v2.9.2: Strictly Background-Only 24-Tap Vogel Bokeh DoF (hero face/eyes/CD ALWAYS 100% razor sharp!)
         float bg_delta = d0 - (u_focus_dist + max(2.2, u_focus_dist * 0.22));
@@ -1361,7 +2149,7 @@ void main() {
                     tap_col = clamp(tap_col, vec3(0.0), vec3(64.0));
                     // Subtle bokeh highlight boost so distant lamps/windows melt into glowing bokeh orbs
                     float tl = dot(tap_col, vec3(0.2126, 0.7152, 0.0722));
-                    float bw = w * (1.0 + 0.55 * smoothstep(0.85, 2.6, tl));
+                    float bw = w * (1.0 + 1.05 * smoothstep(0.75, 2.2, tl));
                     acc += tap_col * bw;
                     wsum += bw;
                 }
@@ -1391,7 +2179,9 @@ void main() {
         }
         godrays *= (u_godrays_str / 16.0);
     }
-    vec3 col = max((base * ao + bloom * u_bloom_str + godrays) * exp2(u_exposure), vec3(0.0));
+    vec3 vol_col = (u_vol_str > 0.0005) ? clamp(texture(u_vol, v_uv).rgb, vec3(0.0), vec3(4.0)) * u_vol_str : vec3(0.0);
+    if (any(isnan(vol_col)) || any(isinf(vol_col))) vol_col = vec3(0.0);
+    vec3 col = max((base * ao + vol_col + bloom * u_bloom_str + godrays) * exp2(u_exposure), vec3(0.0));
 
     // HDR Tone Mapping -> sRGB
     if (u_tonemap_mode == 0) {
@@ -1430,15 +2220,17 @@ in vec2 v_uv;
 out vec4 f_color;
 uniform sampler2D u_tex;
 uniform vec2 u_texel;
+uniform int u_vflip;
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
 void main() {
-    vec3 rgbM  = texture(u_tex, v_uv).rgb;
-    vec3 rgbNW = texture(u_tex, v_uv + vec2(-1.0, -1.0) * u_texel).rgb;
-    vec3 rgbNE = texture(u_tex, v_uv + vec2( 1.0, -1.0) * u_texel).rgb;
-    vec3 rgbSW = texture(u_tex, v_uv + vec2(-1.0,  1.0) * u_texel).rgb;
-    vec3 rgbSE = texture(u_tex, v_uv + vec2( 1.0,  1.0) * u_texel).rgb;
+    vec2 uv = (u_vflip != 0) ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
+    vec3 rgbM  = texture(u_tex, uv).rgb;
+    vec3 rgbNW = texture(u_tex, uv + vec2(-1.0, -1.0) * u_texel).rgb;
+    vec3 rgbNE = texture(u_tex, uv + vec2( 1.0, -1.0) * u_texel).rgb;
+    vec3 rgbSW = texture(u_tex, uv + vec2(-1.0,  1.0) * u_texel).rgb;
+    vec3 rgbSE = texture(u_tex, uv + vec2( 1.0,  1.0) * u_texel).rgb;
 
     float lM  = luma(rgbM);
     float lNW = luma(rgbNW);
@@ -1462,12 +2254,12 @@ void main() {
     dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * u_texel;
 
     vec3 rgbA = 0.5 * (
-        texture(u_tex, v_uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-        texture(u_tex, v_uv + dir * (2.0 / 3.0 - 0.5)).rgb
+        texture(u_tex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        texture(u_tex, uv + dir * (2.0 / 3.0 - 0.5)).rgb
     );
     vec3 rgbB = rgbA * 0.5 + 0.25 * (
-        texture(u_tex, v_uv + dir * -0.5).rgb +
-        texture(u_tex, v_uv + dir *  0.5).rgb
+        texture(u_tex, uv + dir * -0.5).rgb +
+        texture(u_tex, uv + dir *  0.5).rgb
     );
     float lB = luma(rgbB);
     f_color = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);
@@ -1475,7 +2267,8 @@ void main() {
 """
 
 def _build_inline_phone_draws(vao_m, vao_s, rarm_m):
-    pm = rarm_m @ mat4_translate(0.04, 0.24, -1.04) @ mat4_euler(math.radians(38.0), math.radians(-12.0), math.radians(-18.0))
+    # v4.5: Extended forward/outward on palm exterior so phone is clearly visible in hero's hand
+    pm = rarm_m @ mat4_translate(0.04, 0.42, -1.08) @ mat4_euler(math.radians(32.0), math.radians(-10.0), math.radians(-14.0))
     parts = [
         ((0.36, 0.055, 0.68), (0.0, 0.0, 0.0),      (0.09, 0.10, 0.13), (0.0, 0.0, 0.0)),
         ((0.38, 0.035, 0.70), (0.0, 0.022, 0.0),    (0.15, 0.16, 0.21), (0.0, 0.0, 0.0)),
@@ -1551,7 +2344,7 @@ def compute_socket_clearance(sock_name, prop_bbox, body_depth=1.0):
 def render_limitbreaker_v2(
     bake_path, out_path, glb_cache_dir, width=1080, height=1920,
     look_override=None, vo_wav=None, sheet_out=None,
-    blur=0.5, dof=0.0, weather_mode="auto", frames_range=None, engine_dir=".",
+    blur=0.5, dof=0.0, weather_mode="auto", frames_range=None, engine_dir=".", calib_path=None, calib_dict=None,
 ):
     data = json.loads(Path(bake_path).read_text(encoding="utf-8"))
     all_frames = data["frames"]
@@ -1559,7 +2352,8 @@ def render_limitbreaker_v2(
     t0_seg = float(data.get("t0", 0.0))
     set_name = data.get("set", "baseplate")
     look_name = look_override or data.get("look") or "daylight"
-    look, static_lights, is_indoor = resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir)
+    _calib = load_eevee_calib(calib_path=calib_path, calib_dict=calib_dict)
+    look, static_lights, is_indoor = resolve_look_and_lights(set_name, look_name, glb_cache_dir, engine_dir=engine_dir, calib=_calib)
     weather_kind = resolve_weather(weather_mode, set_name, look_name, is_indoor)
     joint_order = data.get("joint_order", {})
     vo_env = load_vo_envelope(vo_wav, fps) if vo_wav else []
@@ -1583,7 +2377,7 @@ def render_limitbreaker_v2(
     )
 
     if frames_range:
-        a, b = [int(x) for x in frames_range.split("-")]
+        a, b = (int(frames_range[0]), int(frames_range[1])) if isinstance(frames_range, (tuple, list)) else [int(x) for x in str(frames_range).split("-")]
         render_indices = list(range(max(0, a - 1), min(len(all_frames), b)))
     else:
         render_indices = list(range(len(all_frames)))
@@ -1592,6 +2386,10 @@ def render_limitbreaker_v2(
     ctx.enable(moderngl.DEPTH_TEST)
 
     prog_sh = ctx.program(vertex_shader=SHADOW_VS, fragment_shader=SHADOW_FS)
+    prog_vel = ctx.program(vertex_shader=VEL_VS, fragment_shader=VEL_FS)
+    prog_vel_bg = ctx.program(vertex_shader=FS_VS, fragment_shader=VEL_BG_FS)
+    prog_taa_real = ctx.program(vertex_shader=FS_VS, fragment_shader=TAA_RESOLVE_FS)
+    prog_vel_mb = ctx.program(vertex_shader=FS_VS, fragment_shader=VEL_MB_FS)
     prog_main = ctx.program(vertex_shader=MAIN_VS, fragment_shader=MAIN_FS)
     prog_face = ctx.program(vertex_shader=FACE_VS, fragment_shader=FACE_FS)
     prog_weather = ctx.program(vertex_shader=QUAD_VS, fragment_shader=WEATHER_FS)
@@ -1601,11 +2399,14 @@ def render_limitbreaker_v2(
     prog_accum = ctx.program(vertex_shader=FS_VS, fragment_shader=ACCUM_FS)
     prog_kdown = ctx.program(vertex_shader=FS_VS, fragment_shader=KAWASE_DOWN_FS)
     prog_kup = ctx.program(vertex_shader=FS_VS, fragment_shader=KAWASE_UP_FS)
+    prog_vol = ctx.program(vertex_shader=FS_VS, fragment_shader=VOLUMETRIC_FS)
+    prog_vol_dn = ctx.program(vertex_shader=FS_VS, fragment_shader=VOL_DENOISE_FS)
     prog_comp = ctx.program(vertex_shader=FS_VS, fragment_shader=FINAL_COMP_FS)
     prog_fxaa = ctx.program(vertex_shader=FS_VS, fragment_shader=FXAA_FS)
 
     box_vbo = ctx.buffer(make_ccw_box().tobytes())
     vao_box_sh = ctx.vertex_array(prog_sh, [(box_vbo, "3f 20x", "in_pos")])
+    vao_box_vel = ctx.vertex_array(prog_vel, [(box_vbo, "3f 20x", "in_pos")])
     vao_box_main = ctx.vertex_array(prog_main, [(box_vbo, "3f 3f 2f", "in_pos", "in_norm", "in_uv")])
     quad_vbo = ctx.buffer(make_face_quad().tobytes())
     face_vbo = ctx.buffer(make_curved_face_mesh().tobytes())
@@ -1619,10 +2420,16 @@ def render_limitbreaker_v2(
     vao_accum = ctx.vertex_array(prog_accum, [(fs_vbo, "2f", "in_pos")])
     vao_kdown = ctx.vertex_array(prog_kdown, [(fs_vbo, "2f", "in_pos")])
     vao_kup = ctx.vertex_array(prog_kup, [(fs_vbo, "2f", "in_pos")])
+    vao_vol = ctx.vertex_array(prog_vol, [(fs_vbo, "2f", "in_pos")])
+    vao_vol_dn = ctx.vertex_array(prog_vol_dn, [(fs_vbo, "2f", "in_pos")])
     vao_comp = ctx.vertex_array(prog_comp, [(fs_vbo, "2f", "in_pos")])
     vao_fxaa = ctx.vertex_array(prog_fxaa, [(fs_vbo, "2f", "in_pos")])
+    vao_vel_bg = ctx.vertex_array(prog_vel_bg, [(fs_vbo, "2f", "in_pos")])
+    vao_taa_real = ctx.vertex_array(prog_taa_real, [(fs_vbo, "2f", "in_pos")])
+    vao_vel_mb = ctx.vertex_array(prog_vel_mb, [(fs_vbo, "2f", "in_pos")])
 
     set_prims, _ = load_glb_primitives(ctx, prog_main, prog_sh, os.path.join(glb_cache_dir, "sets", f"{set_name}.glb"))
+    vao_set_sh_merged, vao_set_vel_merged = _build_merged_shadow_vao(ctx, prog_sh, set_prims, prog_vel=prog_vel) if set_prims else (None, None)
     prop_glbs = {}
     props_dir = os.path.join(glb_cache_dir, "props")
     if os.path.isdir(props_dir):
@@ -1630,13 +2437,14 @@ def render_limitbreaker_v2(
             if fn.endswith(".glb"):
                 stem = fn[:-4]
                 prims, _ = load_glb_primitives(ctx, prog_main, prog_sh, os.path.join(props_dir, fn))
+                vao_p_sh, vao_p_vel = _build_merged_shadow_vao(ctx, prog_sh, prims, prog_vel=prog_vel)
                 meta_j = os.path.join(props_dir, f"{stem}.json")
                 bbox = [0.5, 0.35, 0.5]
                 if os.path.isfile(meta_j):
                     try: bbox = json.loads(Path(meta_j).read_text(encoding="utf-8")).get("bbox", bbox)
                     except Exception: pass
                 pbounds = _measure_glb_bounds(os.path.join(props_dir, fn))
-                prop_glbs[stem] = {"prims": prims, "bbox": bbox, "bounds": pbounds}
+                prop_glbs[stem] = {"prims": prims, "vao_sh_merged": vao_p_sh, "vao_vel_merged": vao_p_vel, "bbox": bbox, "bounds": pbounds}
 
     avatar_glbs = {}
     for role, av_name in (data.get("actors") or {}).items():
@@ -1645,15 +2453,18 @@ def render_limitbreaker_v2(
             meta = json.loads(Path(meta_p).read_text(encoding="utf-8"))
             piv_map = extract_joint_pivots(meta)
             parts = {}
+            parts_sh = {}
+            parts_vel = {}
             head_bounds = None
             for pname, fname in meta.get("parts", {}).items():
                 off = piv_map.get(pname) or DEFAULT_R6_PIVOTS.get(pname, (0.0, 0.0, 0.0))
                 gp = os.path.join(glb_cache_dir, "avatars", av_name, fname)
                 prims, hb = load_glb_primitives(ctx, prog_main, prog_sh, gp, pivot_offset=off, part_name=pname)
                 parts[pname] = prims
+                parts_sh[pname], parts_vel[pname] = _build_merged_shadow_vao(ctx, prog_sh, prims, prog_vel=prog_vel)
                 if pname == "Head" and hb is not None:
                     head_bounds = hb
-            avatar_glbs[role] = {"parts": parts, "meta": meta, "pivots": piv_map, "head_bounds": head_bounds}
+            avatar_glbs[role] = {"parts": parts, "parts_sh": parts_sh, "parts_vel": parts_vel, "meta": meta, "pivots": piv_map, "head_bounds": head_bounds}
 
     print(f"[GLB v2.5] Set '{set_name}': {len(set_prims)} meshes, {len(static_lights)} set lights (top 4 omni-shadowed) + SSR/HBAO | Props: {len(prop_glbs)} | Avatars: {list(avatar_glbs.keys())} | Weather: {weather_kind}")
 
@@ -1665,16 +2476,31 @@ def render_limitbreaker_v2(
             weather_particles.append((rng.uniform(-9.0, 9.0), rng.uniform(7.0, 18.0), rng.uniform(-3.0, 9.0), rng.uniform(0.0, 6.28)))
 
     sh_depth = ctx.depth_texture((2048, 2048))
-    sh_depth.compare_func = "<="
+    sh_depth.compare_func = ""
+    sh_depth.filter = (moderngl.NEAREST, moderngl.NEAREST)
     sh_depth.repeat_x = False; sh_depth.repeat_y = False
     fbo_sh = ctx.framebuffer(depth_attachment=sh_depth)
 
-    # v2.8.0: 6x4 omni point-light shadow atlas (top 4 point lights x 6 cubemap faces @ 384x384)
+    # v2.8.0 / v5.2 PCSS: 6x4 omni point-light shadow atlas (raw depth for blocker search + contact-hardening penumbra)
     PT_SH_TILE = 384
     pt_sh_depth = ctx.depth_texture((PT_SH_TILE * 6, PT_SH_TILE * 4))
-    pt_sh_depth.compare_func = "<="
+    pt_sh_depth.compare_func = ""
+    pt_sh_depth.filter = (moderngl.NEAREST, moderngl.NEAREST)
     pt_sh_depth.repeat_x = False; pt_sh_depth.repeat_y = False
     fbo_pt_sh = ctx.framebuffer(depth_attachment=pt_sh_depth)
+    # v5.1 Lossless Speedup: Static set omni-shadow depth cache via 1-quad GPU depth copy (100% bit-exact)
+    pt_sh_depth_static = ctx.depth_texture((PT_SH_TILE * 6, PT_SH_TILE * 4))
+    pt_sh_depth_static.compare_func = ""
+    pt_sh_depth_static.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    pt_sh_depth_static.repeat_x = False; pt_sh_depth_static.repeat_y = False
+    fbo_pt_sh_static = ctx.framebuffer(depth_attachment=pt_sh_depth_static)
+    prog_depth_copy = ctx.program(
+        vertex_shader=FS_VS,
+        fragment_shader="#version 330\nin vec2 v_uv;\nuniform sampler2D u_depth;\nvoid main(){ gl_FragDepth = texture(u_depth, v_uv).r; }\n",
+    )
+    vao_depth_copy = ctx.vertex_array(prog_depth_copy, [(fs_vbo, "2f", "in_pos")])
+    prog_depth_copy["u_depth"].value = 0
+    _static_pt_cache = {"key": None, "vps_t": [np.eye(4, dtype="f4") for _ in range(24)], "vps_bytes": [None] * 24}
     pt_proj_90 = mat4_perspective(90.0, 1.0, 0.22, 42.0)
     PT_FACE_DIRS = (
         np.array([ 1.0,  0.0,  0.0], dtype="f4"),
@@ -1706,11 +2532,61 @@ def render_limitbreaker_v2(
 
     accum_tex = ctx.texture((width, height), 4, dtype="f2")
     fbo_accum = ctx.framebuffer(color_attachments=[accum_tex])
+    taa_tex = ctx.texture((width, height), 4, dtype="f2")
+    fbo_taa = ctx.framebuffer(color_attachments=[taa_tex])
+    taa_tmp_tex = ctx.texture((width, height), 4, dtype="f2")
+    taa_tmp_dep = ctx.depth_texture((width, height))
+    fbo_taa_tmp = ctx.framebuffer(color_attachments=[taa_tmp_tex], depth_attachment=taa_tmp_dep)
+    vel_tex = ctx.texture((width, height), 2, dtype="f2")
+    vel_tex.filter = (moderngl.NEAREST, moderngl.NEAREST); vel_tex.repeat_x = False; vel_tex.repeat_y = False
+    vel_dep = ctx.depth_renderbuffer((width, height))
+    fbo_vel = ctx.framebuffer(color_attachments=[vel_tex], depth_attachment=vel_dep)
+    taa_hist_tex = ctx.texture((width, height), 4, dtype="f2")
+    taa_hist_tex.filter = (moderngl.LINEAR, moderngl.LINEAR); taa_hist_tex.repeat_x = False; taa_hist_tex.repeat_y = False
+    fbo_taa_hist = ctx.framebuffer(color_attachments=[taa_hist_tex])
+    taa_out_tex = ctx.texture((width, height), 4, dtype="f2")
+    taa_out_tex.filter = (moderngl.LINEAR, moderngl.LINEAR); taa_out_tex.repeat_x = False; taa_out_tex.repeat_y = False
+    fbo_taa_out = ctx.framebuffer(color_attachments=[taa_out_tex])
+    prog_taa_real["u_curr"].value = 0
+    prog_taa_real["u_hist"].value = 1
+    prog_taa_real["u_vel"].value = 2
+    prog_taa_real["u_texel"].value = (1.0 / float(width), 1.0 / float(height))
+    prog_vel_mb["u_tex"].value = 0
+    prog_vel_mb["u_vel"].value = 1
+    prog_vel_mb["u_depth"].value = 2
+    _use_vel_mb = (os.environ.get("AXLGL_VEL_MB", "1").strip() != "0")
+    if _use_vel_mb:
+        print(f"[VEL/TAA v5.5] RG16F velocity buffer + 1-pass Real TAA + 16-tap motion blur ON (single-frame/cut TAA={os.environ.get('AXLGL_TAA','4')})")
+    _vel_state = {"prev_vp_b": None, "prev_cam_pos": None, "prev_cut": None, "prev_models": {}, "hist_valid": False}
+    _last_vel_draws = []
+    prog_taa_add = ctx.program(
+        vertex_shader=FS_VS,
+        fragment_shader="#version 330\nin vec2 v_uv; out vec4 f_color; uniform sampler2D u_tex; uniform float u_w; void main(){ f_color = vec4(texture(u_tex, v_uv).rgb * u_w, 1.0); }\n",
+    )
+    vao_taa_add = ctx.vertex_array(prog_taa_add, [(fs_vbo, "2f", "in_pos")])
+    _taa_n = max(1, min(8, int(os.environ.get("AXLGL_TAA", "4"))))
+    _halton_pts = [
+        (0.0, 0.0),
+        (0.25, -0.1667),
+        (-0.25, 0.1667),
+        (0.125, -0.3889),
+        (-0.375, -0.0556),
+        (0.375, 0.2778),
+        (-0.125, -0.2778),
+        (0.0625, 0.3889),
+    ]
 
-    bloom_sizes = [(width // 2, height // 2), (width // 4, height // 4), (width // 8, height // 8), (width // 16, height // 16)]
+    bloom_sizes = [(width // 2, height // 2), (width // 4, height // 4), (width // 8, height // 8), (width // 16, height // 16), (max(16, width // 32), max(16, height // 32))]
     bloom_texs = [ctx.texture(sz, 4, dtype="f2") for sz in bloom_sizes]
     for bt in bloom_texs: bt.repeat_x = False; bt.repeat_y = False
     bloom_fbos = [ctx.framebuffer(color_attachments=[bt]) for bt in bloom_texs]
+    vol_w, vol_h = max(2, width // 2), max(2, height // 2)
+    vol_tex0 = ctx.texture((vol_w, vol_h), 4, dtype="f2")
+    vol_tex0.filter = (moderngl.LINEAR, moderngl.LINEAR); vol_tex0.repeat_x = False; vol_tex0.repeat_y = False
+    fbo_vol0 = ctx.framebuffer(color_attachments=[vol_tex0])
+    vol_tex1 = ctx.texture((vol_w, vol_h), 4, dtype="f2")
+    vol_tex1.filter = (moderngl.LINEAR, moderngl.LINEAR); vol_tex1.repeat_x = False; vol_tex1.repeat_y = False
+    fbo_vol1 = ctx.framebuffer(color_attachments=[vol_tex1])
     comp_tex = ctx.texture((width, height), 3)
     comp_tex.repeat_x = False; comp_tex.repeat_y = False
     fbo_comp = ctx.framebuffer(color_attachments=[comp_tex])
@@ -1770,19 +2646,19 @@ def render_limitbreaker_v2(
     png_pool = None; png_futs = []
     if is_dir_out:
         os.makedirs(out_path, exist_ok=True)
-        png_pool = ThreadPoolExecutor(max_workers=4)
-    ff = None; codec = "png_dir" if is_dir_out else "png"
+        png_pool = ThreadPoolExecutor(max_workers=min(8, max(4, os.cpu_count() or 4)))
+    _pipe_vflip = (os.environ.get("AXLGL_PIPE_VFLIP", "1").strip() != "0") and is_mp4_out
+    _pipe_async = (os.environ.get("AXLGL_PIPE_ASYNC", "1").strip() != "0") and is_mp4_out
+    ff = None; pipe_writer = None; codec = "png_dir" if is_dir_out else "png"
     if is_mp4_out:
-        _probe = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
-            capture_output=True,
-        )
-        codec = "h264_nvenc" if _probe.returncode == 0 else "libx264"
-        ff_cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-vcodec", "rawvideo", "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps), "-i", "-"]
-        if vo_wav and os.path.isfile(vo_wav):
-            ff_cmd += ["-i", vo_wav, "-c:a", "aac", "-b:a", "192k", "-shortest"]
-        ff_cmd += ["-vf", "vflip", "-c:v", codec, "-pix_fmt", "yuv420p", *(["-preset", "p4", "-cq", "18"] if "nvenc" in codec else ["-preset", "fast", "-crf", "17"]), out_path]
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        ff_cmd, codec = _build_ffmpeg_pipe_cmd(out_path, width, height, fps, vo_wav=vo_wav, gpu_vflip=_pipe_vflip)
         ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        if _pipe_async:
+            pipe_writer = _AsyncPipeWriter(ff)
+        _cq_v = os.environ.get("AXLGL_NVENC_CQ", "14").strip()
+        _crf_v = os.environ.get("AXLGL_X264_CRF", "12").strip()
+        print(f"[PIPE v5.6] Direct FFmpeg pipe ON | codec={codec} | gpu_vflip={int(_pipe_vflip)} | async={int(_pipe_async)} | cq={_cq_v}/crf={_crf_v}")
 
     sdir = np.array(look["sun_dir"], dtype="f4"); sdir = sdir / max(1e-6, np.linalg.norm(sdir))
     prog_sky["u_top"].value = look["sky_top"]
@@ -1790,17 +2666,46 @@ def render_limitbreaker_v2(
     # Dual-color sky/ground hemisphere ambient derived from color-world palette
     amb_base = np.array(look["amb_col"], dtype="f4")
     sky_top = np.array(look["sky_top"], dtype="f4")
-    _is_dark_look = any(k in (look_name or "").lower() or k in (set_name or "").lower() for k in DARK_LOOK_KEYS)
+    _lk_low_rb = (look_name or "").strip().lower()
+    _is_explicit_warm_rb = any(k in _lk_low_rb for k in ("warm", "studio", "daylight", "golden", "sunset"))
+    _is_dark_look = (not _is_explicit_warm_rb) and any(k in _lk_low_rb or k in (set_name or "").lower() for k in DARK_LOOK_KEYS)
     cool_fill = np.array([0.008, 0.009, 0.012], dtype="f4") if (is_indoor and not _is_dark_look) else np.array([0.010, 0.012, 0.016], dtype="f4")
-    amb_sky = tuple(np.clip(amb_base * (1.05 if is_indoor else 1.45) + sky_top * (0.08 if is_indoor else 0.22) + cool_fill, 0.018, 1.4).tolist())
-    amb_gnd = tuple(np.clip(amb_base * (0.82 if is_indoor else 0.95) + np.array([0.006, 0.008, 0.014], dtype="f4"), 0.014, 1.0).tolist())
+    _is_twi = any(k in (look_name or "").lower() or k in (set_name or "").lower() for k in TWILIGHT_LOOK_KEYS)
+    _sky_add = 0.06 if (is_indoor or _is_dark_look or _is_twi) else 0.18
+    _amb_mul = 1.02 if (is_indoor or _is_dark_look or _is_twi) else 1.35
+    amb_sky = tuple(np.clip(amb_base * _amb_mul + sky_top * _sky_add + cool_fill * (0.12 if (_is_dark_look or _is_twi) else 0.70), 0.004, 1.4).tolist())
+    amb_gnd = tuple(np.clip(amb_base * (0.65 if (_is_dark_look or _is_twi) else 0.85) + np.array([0.003, 0.004, 0.008], dtype="f4"), 0.004, 1.0).tolist())
 
     prog_main["u_sun_dir"].value = tuple(sdir.tolist())
     prog_main["u_sun_col"].value = look["sun_col"]
     prog_main["u_sun_int"].value = look["sun_int"]
     prog_main["u_amb_sky"].value = amb_sky
     prog_main["u_amb_gnd"].value = amb_gnd
+    _sh_enabled = (os.environ.get("AXLGL_SH", "1").strip() != "0")
+    _sh_l2 = look.get("sh_l2") if _sh_enabled else None
+    if _sh_l2 is not None:
+        _sh_blend = float(os.environ.get("AXLGL_SH_BLEND", "0.75"))
+        _sh_scale = float(os.environ.get("AXLGL_SH_SCALE", "1.0"))
+        prog_main["u_use_sh"].value = 1
+        prog_main["u_sh_blend"].value = _sh_blend
+        prog_main["u_sh_scale"].value = _sh_scale
+        prog_main["u_sh"].value = [tuple(r) for r in _sh_l2]
+        print(f"[SH v5.3.1] Active L2 probe '{set_name}:{look.get('sh_source')}' | L0_irr={tuple(round(c * 0.282095, 3) for c in _sh_l2[0])} | blend={_sh_blend:.2f} scale={_sh_scale:.2f}")
+    else:
+        prog_main["u_use_sh"].value = 0
+        prog_main["u_sh_blend"].value = 0.0
+        prog_main["u_sh_scale"].value = 1.0
+        prog_main["u_sh"].value = [(0.0, 0.0, 0.0)] * 9
+    _cp = _get_calib_params(_calib, look.get("look_key", look_name), set_name)
+    _is_twilight_look = any(k in (look.get("look_key", "") or "").lower() or k in (set_name or "").lower() for k in TWILIGHT_LOOK_KEYS)
+    _stud_env = os.environ.get("AXLGL_STUDS", "auto").strip().lower()
+    _stud_val = 1.0 if (_stud_env == "1" or (_stud_env == "auto" and "baseplate" in (set_name or "").lower())) else 0.0
+    _fog_max = float(_cp.get("fog_max", 0.48 if _is_twilight_look else 0.42))
+    _fog_start = float(_cp.get("fog_start", 14.0 if _is_twilight_look else 22.0))
+    _fog_range = float(_cp.get("fog_range", 48.0 if _is_twilight_look else 68.0))
     prog_main["u_haze_col"].value = look["haze_col"]
+    prog_main["u_stud_str"].value = _stud_val
+    prog_main["u_fog_params"].value = (_fog_start, _fog_range, _fog_max)
     prog_main["u_shadow_map"].value = 0
     prog_main["u_albedo_tex"].value = 1
     prog_main["u_norm_tex"].value = 2
@@ -1842,23 +2747,46 @@ def render_limitbreaker_v2(
     prog_main["u_hero_rim_col"].value = _eff_rim_col
     prog_main["u_hero_rim_str"].value = _hero_rim_base
     prog_main["u_hero_rim_dir"].value = (0.35, -0.75, 0.55)
-    _dof_scale = float(os.environ.get("LB_DOF_SCALE", "1.0"))
+    _dof_scale = float(os.environ.get("LB_DOF_SCALE", "1.0")) * float(_cp.get("dof_mult", 1.65 if _is_twilight_look else 1.10)) * (width / 1080.0)
+    _hero_key_mult = float(_cp.get("hero_key_mult", 0.32 if (_is_twilight_look or _is_dark_look) else 0.85))
+    _exp_base = float(os.environ.get("LB_EXPOSURE", str(look.get("exposure", 0.0)))) + float(_cp.get("exposure_bias", 0.0))
 
     prog_comp["u_scene"].value = 6
     prog_comp["u_depth"].value = 7
+    prog_vol["u_shadow_map"].value = 0
+    prog_vol["u_depth"].value = 7
+    prog_vol["u_pt_shadow_atlas"].value = 10
+    prog_vol["u_sun_dir"].value = tuple(sdir.tolist())
+    prog_vol["u_sun_col"].value = look["sun_col"]
+    prog_vol["u_sun_int"].value = look["sun_int"]
+    prog_vol_dn["u_vol_tex"].value = 0
+    prog_vol_dn["u_depth"].value = 7
+    _vol_mult = max(0.0, float(os.environ.get("AXLGL_VOLUMETRIC", "1.0")))
+    _vol_base = 0.032 if weather_kind in ("rain", "snow", "motes") else (0.022 if is_indoor else 0.016)
+    _vol_density = _vol_base * _vol_mult
+    if _vol_mult > 0.0005:
+        print(f"[VOL v5.4] Half-res {vol_w}x{vol_h} shadow-mapped beams ON | density={_vol_density:.4f} (mult={_vol_mult:.2f})")
+    _last_vol_state = {}
     prog_comp["u_bloom"].value = 8
+    prog_comp["u_vol"].value = 11
+    prog_comp["u_vol_str"].value = 0.0
     prog_comp["u_bloom_str"].value = look["bloom"]
-    prog_comp["u_exposure"].value = float(os.environ.get("LB_EXPOSURE", str(look.get("exposure", 0.0))))
-    prog_comp["u_sat"].value = float(look.get("sat", 1.08))
-    prog_comp["u_contrast"].value = float(look.get("contrast", 0.05))
+    prog_comp["u_exposure"].value = _exp_base
+    prog_comp["u_sat"].value = float(look.get("sat", 1.08)) * float(_cp.get("sat_mult", 1.0))
+    prog_comp["u_contrast"].value = float(look.get("contrast", 0.05)) + float(_cp.get("contrast_bias", 0.0))
     prog_comp["u_lift"].value = tuple(float(v) for v in look.get("lift", (0.0, 0.0, 0.0)))
     prog_comp["u_tonemap_mode"].value = tm_mode
     prog_comp["u_vignette"].value = vig_val
     prog_comp["u_texel"].value = (1.0 / width, 1.0 / height)
     prog_comp["u_sun_uv"].value = (0.5, 0.82)
     prog_comp["u_godrays_str"].value = float(os.environ.get("AXLGL_GODRAYS", "0.0"))
+    prog_comp["u_sky_top"].value = look["sky_top"]
+    prog_comp["u_sky_bot"].value = look["sky_bot"]
+    prog_comp["u_ssgi_str"].value = float(os.environ.get("AXLGL_SSGI", "0.24"))
+    prog_comp["u_sun_dir"].value = tuple(sdir.tolist())
     prog_fxaa["u_tex"].value = 9
     prog_fxaa["u_texel"].value = (1.0 / width, 1.0 / height)
+    prog_fxaa["u_vflip"].value = 1 if _pipe_vflip else 0
     prog_comp["u_dof_strength"].value = 0.0 if dof < 0 else (3.6 if dof == 0 else max(0.5, min(6.0, 12.0 / max(1.4, dof))))
 
     actor_colors = [(0.22, 0.52, 0.92), (0.88, 0.36, 0.54), (0.28, 0.74, 0.52), (0.72, 0.48, 0.90)]
@@ -1868,7 +2796,25 @@ def render_limitbreaker_v2(
     sample_indices = set(np.linspace(0, max(0, len(render_indices) - 1), 4, dtype=int).tolist())
     sample_imgs = []
 
-    def _render_substep(fr, t_now, target_fbo):
+    _IDENT_MAT = mat4_identity()
+    _IDENT_BYTES = _IDENT_MAT.T.tobytes()
+    _FALLBACK_FLOOR_MAT = mat4_translate(0, 0, -0.25) @ mat4_scale(36.0, 36.0, 0.5)
+    _FALLBACK_FLOOR_BYTES = _FALLBACK_FLOOR_MAT.T.tobytes()
+    _u_sh_vp = prog_sh["u_light_vp"]
+    _u_sh_model = prog_sh["u_model"]
+    _u_main_model = prog_main["u_model"]
+    _u_main_color = prog_main["u_color"]
+    _u_main_rough = prog_main["u_rough"]
+    _u_main_metal = prog_main["u_metal"]
+    _u_main_emit = prog_main["u_emit_col"]
+    _u_main_is_set = prog_main["u_is_set"]
+    _u_main_use_tex = prog_main["u_use_tex"]
+    _u_main_use_norm = prog_main["u_use_norm"]
+    _u_main_use_emit = prog_main["u_use_emit"]
+    _u_main_use_mr = prog_main["u_use_mr"]
+    _share_mb_shadows = (os.environ.get("AXLGL_SHARE_MB_SHADOWS", "0") == "1")
+
+    def _render_substep(fr, t_now, target_fbo, reuse_shadows=False, taa_override=None, jitter_idx=0, collect_vel=False):
         c = fr["cam"]
         cam_pos = np.array(c["pos"], dtype="f4"); cam_tgt = np.array(c["target"], dtype="f4")
         focus_dist = float(np.linalg.norm(cam_pos - cam_tgt))
@@ -1890,16 +2836,25 @@ def render_limitbreaker_v2(
         bb_rot[:3, 0] = -right; bb_rot[:3, 1] = -fwd; bb_rot[:3, 2] = cam_up
 
         draws = []
+        sh_draws_static = []
+        sh_draws_dyn = []
+        vel_draws = []
         face_draws = []
         contact_draws = []
         glint_draws = []
 
         if set_prims:
-            ident = mat4_identity()
+            if vao_set_sh_merged is not None:
+                sh_draws_static.append((vao_set_sh_merged, _IDENT_BYTES))
+            if collect_vel and vao_set_vel_merged is not None:
+                vel_draws.append((vao_set_vel_merged, "__set__", _IDENT_BYTES))
             for sp in set_prims:
-                draws.append((sp["vao_main"], sp["vao_sh"], ident, sp["color"], sp["rough"], sp["metal"], sp["emit_col"], sp["tex"], sp["norm_tex"], sp["emit_tex"], sp["mr_tex"], 1))
+                draws.append((sp["vao_main"], sp["vao_sh"], _IDENT_BYTES, sp["color"], sp["rough"], sp["metal"], sp["emit_col"], sp["tex"], sp["norm_tex"], sp["emit_tex"], sp["mr_tex"], 1))
         else:
-            draws.append((vao_box_main, vao_box_sh, mat4_translate(0, 0, -0.25) @ mat4_scale(36.0, 36.0, 0.5), (0.30, 0.32, 0.36), 0.78, 0.0, (0,0,0), None, None, None, None, 1))
+            sh_draws_static.append((vao_box_sh, _FALLBACK_FLOOR_BYTES))
+            if collect_vel:
+                vel_draws.append((vao_box_vel, "__floor__", _FALLBACK_FLOOR_BYTES))
+            draws.append((vao_box_main, vao_box_sh, _FALLBACK_FLOOR_BYTES, (0.30, 0.32, 0.36), 0.78, 0.0, (0,0,0), None, None, None, None, 1))
 
         fr_props = fr.get("props", {})
         for idx_p, p in enumerate(static_props):
@@ -1917,9 +2872,14 @@ def render_limitbreaker_v2(
                 rot_m = mat4_rot_z(math.radians(float(ov.get("yaw", p.get("yaw", 0.0)))))
             safe_k = str(p.get("prop") or p.get("item") or p.get("kind") or "").replace("/", "_").replace(" ", "_")
             if safe_k in prop_glbs:
-                pm = mat4_translate(px, py, pz) @ rot_m @ mat4_scale(sc, sc, sc)
+                pm_b = (mat4_translate(px, py, pz) @ rot_m @ mat4_scale(sc, sc, sc)).T.tobytes()
+                _psh = prop_glbs[safe_k].get("vao_sh_merged")
+                if _psh is not None:
+                    sh_draws_dyn.append((_psh, pm_b))
+                if collect_vel and prop_glbs[safe_k].get("vao_vel_merged") is not None:
+                    vel_draws.append((prop_glbs[safe_k]["vao_vel_merged"], f"prop:{pname}", pm_b))
                 for pp in prop_glbs[safe_k]["prims"]:
-                    draws.append((pp["vao_main"], pp["vao_sh"], pm, pp["color"], pp["rough"], pp["metal"], pp["emit_col"], pp["tex"], pp["norm_tex"], pp["emit_tex"], pp["mr_tex"], 0))
+                    draws.append((pp["vao_main"], pp["vao_sh"], pm_b, pp["color"], pp["rough"], pp["metal"], pp["emit_col"], pp["tex"], pp["norm_tex"], pp["emit_tex"], pp["mr_tex"], 0))
 
         # Dynamic per-actor HERO_RIMS & HERO_KEYS (up to 4 dynamic lights appended to static_lights)
         frame_lights = list(static_lights[:8])
@@ -1933,7 +2893,7 @@ def render_limitbreaker_v2(
 
             # Soft contact shadow disc planted under feet
             if lz > -0.15:
-                contact_draws.append(mat4_translate(lx, ly, max(0.015, lz + 0.015)) @ mat4_scale(2.4, 1.8, 1.0))
+                contact_draws.append(mat4_translate(lx, ly, max(0.015, lz + 0.015)) @ mat4_scale(2.7, 2.0, 1.0))
 
             # v2.8.4: Subtle hero sky-fill key & cool rim (matches EEVEE character separation & skin brightness without muddying clothes)
             if (not aname.startswith(("extra_", "crowd_"))) and len(frame_lights) + 2 <= 12:
@@ -1945,13 +2905,22 @@ def render_limitbreaker_v2(
                 rpos = ap + back * 3.1 + side * 1.1 + np.array([0.0, 0.0, 1.5], dtype="f4")
                 kpos = ap - back * 3.4 - side * 1.6 + np.array([0.0, 0.0, 1.4], dtype="f4")
                 if static_lights:
-                    # v2.8.6: No rear rim (it over-lit the back shelves); cool-neutral front sky fill lifts hero face/shoes/jeans cleanly
-                    front_fill_pos = ap - back * 3.1 - side * 0.8 + np.array([0.0, 0.0, 0.7], dtype="f4")
-                    soft_sky_fill = (1.00, 0.94, 0.86)
-                    frame_lights.append((tuple(front_fill_pos.tolist()), soft_sky_fill, key_pow * 3.00))
+                    # v4.5: Upper-chest studio softbox (lz+3.3) illuminates beanie knit, hoodie & white shoes evenly (softened on face in shader)
+                    front_fill_pos = ap - back * 3.4 - side * 1.0 + np.array([0.0, 0.0, -0.2], dtype="f4")
+                    if "den" in (set_name or "").lower():
+                        soft_sky_fill = (1.00, 0.89, 0.76)
+                        ff_pow = key_pow * 2.65 * _hero_key_mult
+                    elif _is_twilight_look or _is_dark_look:
+                        soft_sky_fill = key_col_lin
+                        ff_pow = key_pow * 1.55 * _hero_key_mult
+                    else:
+                        soft_sky_fill = tuple(0.65 * (1.00, 0.94, 0.86)[c] + 0.35 * key_col_lin[c] for c in range(3))
+                        ff_pow = key_pow * 2.60 * _hero_key_mult
+                    if ff_pow > 0.02:
+                        frame_lights.append((tuple(front_fill_pos.tolist()), soft_sky_fill, ff_pow))
                 else:
                     frame_lights.append((tuple(rpos.tolist()), rim_col_lin, rim_pow))
-                    frame_lights.append((tuple(kpos.tolist()), key_col_lin, key_pow))
+                    frame_lights.append((tuple(kpos.tolist()), key_col_lin, key_pow * _hero_key_mult))
 
             fn, fn_base = st.get("face"), st.get("face_base") or st.get("face")
             is_talk = (fn == "talk" or fn_base == "talk")
@@ -1971,25 +2940,40 @@ def render_limitbreaker_v2(
 
             if aname in avatar_glbs and avatar_glbs[aname]["parts"]:
                 head_ftex = get_head_face_tex(emo, st.get("blink_amt", 1.0 if fn == "blink" else 0.0), m_open, st.get("eye_offset") or (0.0, 0.0))
+                _parts_sh = avatar_glbs[aname].get("parts_sh", {})
+                _parts_vel = avatar_glbs[aname].get("parts_vel", {})
                 for pname, pmat in part_xfs.items():
+                    pmat_b = pmat.T.tobytes()
+                    _av_sh = _parts_sh.get(pname)
+                    if _av_sh is not None:
+                        sh_draws_dyn.append((_av_sh, pmat_b))
+                    if collect_vel and _parts_vel.get(pname) is not None:
+                        vel_draws.append((_parts_vel[pname], f"av:{aname}:{pname}", pmat_b))
                     for ap_p in avatar_glbs[aname]["parts"].get(pname, []):
                         if ap_p.get("is_base_head"):
                             # Render face directly onto Head.glb's real Blender UVMap (0px offset, exact PBR lighting & bangs occlusion!)
-                            draws.append((ap_p["vao_main"], ap_p["vao_sh"], pmat, (1.0, 1.0, 1.0), ap_p["rough"], ap_p["metal"], ap_p["emit_col"], head_ftex, ap_p["norm_tex"], ap_p["emit_tex"], ap_p["mr_tex"], 3))
+                            draws.append((ap_p["vao_main"], ap_p["vao_sh"], pmat_b, (1.0, 1.0, 1.0), ap_p["rough"], ap_p["metal"], ap_p["emit_col"], head_ftex, ap_p["norm_tex"], ap_p["emit_tex"], ap_p["mr_tex"], 3))
                         else:
-                            draws.append((ap_p["vao_main"], ap_p["vao_sh"], pmat, ap_p["color"], ap_p["rough"], ap_p["metal"], ap_p["emit_col"], ap_p["tex"], ap_p["norm_tex"], ap_p["emit_tex"], ap_p["mr_tex"], 2))
+                            draws.append((ap_p["vao_main"], ap_p["vao_sh"], pmat_b, ap_p["color"], ap_p["rough"], ap_p["metal"], ap_p["emit_col"], ap_p["tex"], ap_p["norm_tex"], ap_p["emit_tex"], ap_p["mr_tex"], 2))
                 hb = avatar_glbs[aname].get("head_bounds")
                 if hb is not None:
                     cx, fy, cz, wx, hz = hb
                     actor_head_world[aname] = (head_m @ np.array([cx + 0.22, fy + 0.08, cz + 0.08, 1.0], dtype="f4"))[:3]
             else:
                 shirt, pants = actor_colors[ai % len(actor_colors)], (0.16, 0.19, 0.26)
-                draws.append((vao_box_main, vao_box_sh, part_xfs["Torso"] @ mat4_scale(2.0, 1.0, 2.0), shirt, 0.45, 0.0, (0,0,0), None, None, None, None, 2))
-                draws.append((vao_box_main, vao_box_sh, head_m @ mat4_translate(0, 0, 0.62) @ mat4_scale(1.22, 1.22, 1.22), SKIN_LIN, 0.40, 0.0, (0,0,0), None, None, None, None, 3))
-                draws.append((vao_box_main, vao_box_sh, rarm_m @ mat4_translate(0, 0, -0.5) @ mat4_scale(0.96, 0.96, 2.0), SKIN_LIN, 0.44, 0.0, (0,0,0), None, None, None, None, 2))
-                draws.append((vao_box_main, vao_box_sh, part_xfs["Left Arm"] @ mat4_translate(0, 0, -0.5) @ mat4_scale(0.96, 0.96, 2.0), SKIN_LIN, 0.44, 0.0, (0,0,0), None, None, None, None, 2))
-                draws.append((vao_box_main, vao_box_sh, part_xfs["Right Leg"] @ mat4_translate(0, 0, -1.0) @ mat4_scale(0.96, 0.96, 2.0), pants, 0.58, 0.0, (0,0,0), None, None, None, None, 2))
-                draws.append((vao_box_main, vao_box_sh, part_xfs["Left Leg"] @ mat4_translate(0, 0, -1.0) @ mat4_scale(0.96, 0.96, 2.0), pants, 0.58, 0.0, (0,0,0), None, None, None, None, 2))
+                for _bm, _bc, _br, _bis in (
+                    (part_xfs["Torso"] @ mat4_scale(2.0, 1.0, 2.0), shirt, 0.45, 2),
+                    (head_m @ mat4_translate(0, 0, 0.62) @ mat4_scale(1.22, 1.22, 1.22), SKIN_LIN, 0.40, 3),
+                    (rarm_m @ mat4_translate(0, 0, -0.5) @ mat4_scale(0.96, 0.96, 2.0), SKIN_LIN, 0.44, 2),
+                    (part_xfs["Left Arm"] @ mat4_translate(0, 0, -0.5) @ mat4_scale(0.96, 0.96, 2.0), SKIN_LIN, 0.44, 2),
+                    (part_xfs["Right Leg"] @ mat4_translate(0, 0, -1.0) @ mat4_scale(0.96, 0.96, 2.0), pants, 0.58, 2),
+                    (part_xfs["Left Leg"] @ mat4_translate(0, 0, -1.0) @ mat4_scale(0.96, 0.96, 2.0), pants, 0.58, 2),
+                ):
+                    _bm_b = _bm.T.tobytes()
+                    sh_draws_dyn.append((vao_box_sh, _bm_b))
+                    if collect_vel:
+                        vel_draws.append((vao_box_vel, f"box:{aname}:{_bis}:{_bc[0]:.2f}", _bm_b))
+                    draws.append((vao_box_main, vao_box_sh, _bm_b, _bc, _br, 0.0, (0,0,0), None, None, None, None, _bis))
                 face_draws.append((head_m @ mat4_translate(0.0, 0.625, 0.62) @ mat4_scale(1.16, 1.0, 1.16), ftex))
 
             for sp in held_props_map.get(aname, []):
@@ -2010,10 +2994,6 @@ def render_limitbreaker_v2(
                     if not rel_pos: continue
                     sock_m = mat4_translate(*rel_pos) @ mat4_rot_z(math.radians(rel_yaw))
                 else:
-                    if kind == "phone":
-                        draws.extend(_build_inline_phone_draws(vao_box_main, vao_box_sh, rarm_m)); continue
-                    if kind == "camera":
-                        draws.extend(_build_inline_camera_draws(vao_box_main, vao_box_sh, rarm_m)); continue
                     parent_part, sloc, srot = RIG_SOCKETS.get(sock_name, RIG_SOCKETS["socket_hand_R"])
                     clr = compute_socket_clearance(sock_name, pbbox, body_depth)
                     base_m = part_xfs.get(parent_part, rarm_m) if parent_part else mat4_identity()
@@ -2026,6 +3006,19 @@ def render_limitbreaker_v2(
                                 float(_rpos[1]) - float(_ppos[1]),
                                 float(_rpos[2]) - float(_ppos[2]),
                             )
+                    # v4.5: Prefer cached GLB prop if present; otherwise use pivot-corrected hand matrix for inline fallback
+                    if kind == "phone" and safe_k not in prop_glbs:
+                        for _d in _build_inline_phone_draws(vao_box_main, vao_box_sh, base_m):
+                            _mb = _d[2].T.tobytes() if not isinstance(_d[2], (bytes, bytearray)) else _d[2]
+                            sh_draws_dyn.append((_d[1], _mb))
+                            draws.append((_d[0], _d[1], _mb) + _d[3:])
+                        continue
+                    if kind == "camera" and safe_k not in prop_glbs:
+                        for _d in _build_inline_camera_draws(vao_box_main, vao_box_sh, base_m):
+                            _mb = _d[2].T.tobytes() if not isinstance(_d[2], (bytes, bytearray)) else _d[2]
+                            sh_draws_dyn.append((_d[1], _mb))
+                            draws.append((_d[0], _d[1], _mb) + _d[3:])
+                        continue
                     recenter_m = mat4_identity()
                     if sock_name in ("socket_two_hand", "socket_chest_diagonal") and safe_k in prop_glbs:
                         pb = prop_glbs[safe_k].get("bounds")
@@ -2041,8 +3034,14 @@ def render_limitbreaker_v2(
                         @ recenter_m
                     )
                 if safe_k in prop_glbs:
+                    sock_m_b = sock_m.T.tobytes()
+                    _hsh = prop_glbs[safe_k].get("vao_sh_merged")
+                    if _hsh is not None:
+                        sh_draws_dyn.append((_hsh, sock_m_b))
+                    if collect_vel and prop_glbs[safe_k].get("vao_vel_merged") is not None:
+                        vel_draws.append((prop_glbs[safe_k]["vao_vel_merged"], f"held:{aname}:{safe_k}", sock_m_b))
                     for pp in prop_glbs[safe_k]["prims"]:
-                        draws.append((pp["vao_main"], pp["vao_sh"], sock_m, pp["color"], pp["rough"], pp["metal"], pp["emit_col"], pp["tex"], pp["norm_tex"], pp["emit_tex"], pp["mr_tex"], 0))
+                        draws.append((pp["vao_main"], pp["vao_sh"], sock_m_b, pp["color"], pp["rough"], pp["metal"], pp["emit_col"], pp["tex"], pp["norm_tex"], pp["emit_tex"], pp["mr_tex"], 0))
 
         # Procedural Eye Glint Star FX (triggers from bake.json effects list)
         for fx in effects_list:
@@ -2061,6 +3060,7 @@ def render_limitbreaker_v2(
 
         # Upload frame lights (static + dynamic HERO_RIMS/HERO_KEYS)
         prog_main["u_n_lights"].value = len(frame_lights)
+        prog_main["u_n_static_lights"].value = len(static_lights)
         lpos_arr = [(0.0, 0.0, 0.0)] * 12
         lcol_arr = [(0.0, 0.0, 0.0)] * 12
         lpow_arr = [0.0] * 12
@@ -2074,156 +3074,362 @@ def render_limitbreaker_v2(
         prog_face["u_lcol"].value = lcol_arr
         prog_face["u_lpow"].value = lpow_arr
 
-        # Pass 1a: Sun Directional Shadow Map
-        fbo_sh.use(); ctx.viewport = (0, 0, 2048, 2048); fbo_sh.clear(depth=1.0)
-        prog_sh["u_light_vp"].write(light_vp.T.tobytes())
-        for _, vao_s, m, *_ in draws:
-            prog_sh["u_model"].write(m.T.tobytes())
-            vao_s.render()
+        if not reuse_shadows:
+            # Pass 1a: Sun Directional Shadow Map (v5.0 merged shadow VAOs + pre-transposed matrix bytes)
+            fbo_sh.use(); ctx.viewport = (0, 0, 2048, 2048); fbo_sh.clear(depth=1.0)
+            _u_sh_vp.write(light_vp.T.tobytes())
+            for vao_s, m_b in sh_draws_static:
+                _u_sh_model.write(m_b)
+                vao_s.render()
+            for vao_s, m_b in sh_draws_dyn:
+                _u_sh_model.write(m_b)
+                vao_s.render()
 
-        # Pass 1b (v2.8.0): Omni 6-Face Shadow Atlas for Top 4 Point Lights
-        n_pt_sh = min(4, len(frame_lights))
-        pt_vps_t = [np.eye(4, dtype="f4") for _ in range(24)]
-        if n_pt_sh > 0:
-            fbo_pt_sh.use(); ctx.viewport = (0, 0, PT_SH_TILE * 6, PT_SH_TILE * 4); fbo_pt_sh.clear(depth=1.0)
-            for li in range(n_pt_sh):
-                lp_arr = np.asarray(frame_lights[li][0], dtype="f4")
-                for fi_face, fdir in enumerate(PT_FACE_DIRS):
-                    pvp = pt_proj_90 @ mat4_look_at(lp_arr, lp_arr + fdir)
-                    pt_vps_t[li * 6 + fi_face] = pvp.T
-                    ctx.viewport = (fi_face * PT_SH_TILE, li * PT_SH_TILE, PT_SH_TILE, PT_SH_TILE)
-                    prog_sh["u_light_vp"].write(pvp.T.tobytes())
-                    for _, vao_s, m, *_ in draws:
-                        prog_sh["u_model"].write(m.T.tobytes())
-                        vao_s.render()
-        prog_main["u_n_pt_sh"].value = n_pt_sh
-        prog_main["u_pt_vp"].write(np.ascontiguousarray(pt_vps_t, dtype="f4").tobytes())
+            # Pass 1b (v5.0): Omni 6-Face Shadow Atlas with Auto-Guarded Static Set Depth Cache (100% bit-identical)
+            n_pt_sh = min(4, len(frame_lights))
+            n_static_pt = min(n_pt_sh, len(static_lights))
+            pt_vps_t = [np.eye(4, dtype="f4") for _ in range(24)]
+            if n_pt_sh > 0:
+                use_static_cache = (n_static_pt > 0 and len(sh_draws_static) > 0)
+                if use_static_cache:
+                    _st_key = tuple(
+                        (round(float(frame_lights[li][0][0]), 4), round(float(frame_lights[li][0][1]), 4), round(float(frame_lights[li][0][2]), 4))
+                        for li in range(n_static_pt)
+                    )
+                    if _static_pt_cache["key"] != _st_key:
+                        fbo_pt_sh_static.use(); ctx.viewport = (0, 0, PT_SH_TILE * 6, PT_SH_TILE * 4); fbo_pt_sh_static.clear(depth=1.0)
+                        for li in range(n_static_pt):
+                            lp_arr = np.asarray(frame_lights[li][0], dtype="f4")
+                            for fi_face, fdir in enumerate(PT_FACE_DIRS):
+                                pvp = pt_proj_90 @ mat4_look_at(lp_arr, lp_arr + fdir)
+                                pvp_t = pvp.T
+                                pvp_b = pvp_t.tobytes()
+                                _static_pt_cache["vps_t"][li * 6 + fi_face] = pvp_t
+                                _static_pt_cache["vps_bytes"][li * 6 + fi_face] = pvp_b
+                                ctx.viewport = (fi_face * PT_SH_TILE, li * PT_SH_TILE, PT_SH_TILE, PT_SH_TILE)
+                                _u_sh_vp.write(pvp_b)
+                                for vao_s, m_b in sh_draws_static:
+                                    _u_sh_model.write(m_b)
+                                    vao_s.render()
+                        _static_pt_cache["key"] = _st_key
+                    # Copy static depth atlas into fbo_pt_sh via 1-quad GPU gl_FragDepth pass (100% bit-exact)
+                    fbo_pt_sh.use(); ctx.viewport = (0, 0, PT_SH_TILE * 6, PT_SH_TILE * 4); fbo_pt_sh.clear(depth=1.0)
+                    pt_sh_depth_static.use(0)
+                    vao_depth_copy.render(moderngl.TRIANGLES)
 
-        # Pass 2: 3D World Sky + 4x MSAA Main Multi-Light GGX PBR Pass
-        fbo_msaa.use(); ctx.viewport = (0, 0, width, height); fbo_msaa.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
-        ctx.disable(moderngl.DEPTH_TEST)
-        prog_sky["u_inv_vp"].write(inv_vp.T.tobytes())
-        prog_sky["u_cam_pos"].value = tuple(cam_pos.tolist())
-        vao_sky.render(moderngl.TRIANGLES)
-        ctx.enable(moderngl.DEPTH_TEST)
+                if use_static_cache:
+                    # Static lights: depth already contains static set; draw ONLY dynamic props/avatars
+                    for li in range(n_static_pt):
+                        for fi_face in range(6):
+                            slot = li * 6 + fi_face
+                            pt_vps_t[slot] = _static_pt_cache["vps_t"][slot]
+                            ctx.viewport = (fi_face * PT_SH_TILE, li * PT_SH_TILE, PT_SH_TILE, PT_SH_TILE)
+                            _u_sh_vp.write(_static_pt_cache["vps_bytes"][slot])
+                            for vao_s, m_b in sh_draws_dyn:
+                                _u_sh_model.write(m_b)
+                                vao_s.render()
+                    # Any dynamic lights (li >= n_static_pt): rows were cleared to depth=1.0 in fbo_pt_sh_static
+                    for li in range(n_static_pt, n_pt_sh):
+                        lp_arr = np.asarray(frame_lights[li][0], dtype="f4")
+                        for fi_face, fdir in enumerate(PT_FACE_DIRS):
+                            pvp = pt_proj_90 @ mat4_look_at(lp_arr, lp_arr + fdir)
+                            pt_vps_t[li * 6 + fi_face] = pvp.T
+                            ctx.viewport = (fi_face * PT_SH_TILE, li * PT_SH_TILE, PT_SH_TILE, PT_SH_TILE)
+                            _u_sh_vp.write(pvp.T.tobytes())
+                            for vao_s, m_b in sh_draws_static:
+                                _u_sh_model.write(m_b)
+                                vao_s.render()
+                            for vao_s, m_b in sh_draws_dyn:
+                                _u_sh_model.write(m_b)
+                                vao_s.render()
+                else:
+                    fbo_pt_sh.use(); ctx.viewport = (0, 0, PT_SH_TILE * 6, PT_SH_TILE * 4); fbo_pt_sh.clear(depth=1.0)
+                    for li in range(n_pt_sh):
+                        lp_arr = np.asarray(frame_lights[li][0], dtype="f4")
+                        for fi_face, fdir in enumerate(PT_FACE_DIRS):
+                            pvp = pt_proj_90 @ mat4_look_at(lp_arr, lp_arr + fdir)
+                            pt_vps_t[li * 6 + fi_face] = pvp.T
+                            ctx.viewport = (fi_face * PT_SH_TILE, li * PT_SH_TILE, PT_SH_TILE, PT_SH_TILE)
+                            _u_sh_vp.write(pvp.T.tobytes())
+                            for vao_s, m_b in sh_draws_static:
+                                _u_sh_model.write(m_b)
+                                vao_s.render()
+                            for vao_s, m_b in sh_draws_dyn:
+                                _u_sh_model.write(m_b)
+                                vao_s.render()
+            _pt_vps_bytes = np.ascontiguousarray(pt_vps_t, dtype="f4").tobytes()
+            prog_main["u_n_pt_sh"].value = n_pt_sh
+            prog_main["u_pt_vp"].write(_pt_vps_bytes)
+            _last_vol_state["light_vp_bytes"] = light_vp.T.tobytes()
+            _last_vol_state["n_pt_sh"] = n_pt_sh
+            _last_vol_state["pt_vps_bytes"] = _pt_vps_bytes
+        _last_vol_state["n_static_lights"] = len(static_lights)
+        _last_vol_state["lpos_arr"] = lpos_arr
+        _last_vol_state["lcol_arr"] = lcol_arr
+        _last_vol_state["lpow_arr"] = lpow_arr
 
-        sh_depth.use(0)
-        pt_sh_depth.use(10)
-        # v2.9.0: Per-frame camera-relative Cinema Rim direction (behind/above/side opposite camera, matching HERO_RIMS)
-        _rdir = fwd * 0.72 + right * 0.42 + up_w * 0.55
-        _rdir = _rdir / max(1e-6, float(np.linalg.norm(_rdir)))
-        prog_main["u_hero_rim_dir"].value = tuple(_rdir.tolist())
-        prog_main["u_vp"].write(vp.T.tobytes())
-        prog_main["u_light_vp"].write(light_vp.T.tobytes())
-        prog_main["u_cam_pos"].value = tuple(cam_pos.tolist())
-        for vao_m, _, m, col, rough, metal, em_col, atex, ntex, etex, mrtex, is_set in draws:
-            prog_main["u_model"].write(m.T.tobytes())
-            prog_main["u_color"].value = col
-            prog_main["u_rough"].value = rough
-            prog_main["u_metal"].value = metal
-            prog_main["u_emit_col"].value = em_col
-            prog_main["u_is_set"].value = is_set
-            if atex is not None: atex.use(1); prog_main["u_use_tex"].value = 1
-            else: prog_main["u_use_tex"].value = 0
-            if ntex is not None: ntex.use(2); prog_main["u_use_norm"].value = 1
-            else: prog_main["u_use_norm"].value = 0
-            if etex is not None: etex.use(3); prog_main["u_use_emit"].value = 1
-            else: prog_main["u_use_emit"].value = 0
-            if mrtex is not None: mrtex.use(4); prog_main["u_use_mr"].value = 1
-            else: prog_main["u_use_mr"].value = 0
-            vao_m.render()
+        if collect_vel:
+            _last_vel_draws.clear()
+            _last_vel_draws.extend(vel_draws)
+        _eff_taa = int(taa_override) if taa_override is not None else _taa_n
+        # Pass 2 (v4.0 / v5.5): Halton-N Sub-Pixel Jitter Accumulation (or 1-pass rotating jitter for Real TAA)
+        if _eff_taa > 1:
+            fbo_taa.use(); ctx.viewport = (0, 0, width, height); fbo_taa.clear(0.0, 0.0, 0.0, 1.0)
+        for _tj in range(_eff_taa):
+            _hj = (int(jitter_idx) % len(_halton_pts)) if _eff_taa == 1 else _tj
+            _jx, _jy = _halton_pts[_hj]
+            vp_j = vp.copy()
+            if (_eff_taa > 1 and _tj > 0) or (_eff_taa == 1 and _hj > 0):
+                vp_j[0, :] += ((_jx * 2.0) / float(width)) * vp[3, :]
+                vp_j[1, :] += ((_jy * 2.0) / float(height)) * vp[3, :]
+            prog_main["u_jitter_seed"].value = float(_hj)
+            fbo_msaa.use(); ctx.viewport = (0, 0, width, height); fbo_msaa.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
+            ctx.disable(moderngl.DEPTH_TEST)
+            prog_sky["u_inv_vp"].write(inv_vp.T.tobytes())
+            prog_sky["u_cam_pos"].value = tuple(cam_pos.tolist())
+            vao_sky.render(moderngl.TRIANGLES)
+            ctx.enable(moderngl.DEPTH_TEST)
 
-        # Transparent passes: Foot Contact Shadows + Scene-Lit sv5 Faces + Billboard Weather + Eye Glint
-        ctx.enable(moderngl.BLEND)
-        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-
-        if contact_draws:
-            ctx.depth_mask = False
-            prog_contact["u_vp"].write(vp.T.tobytes())
-            prog_contact["u_alpha"].value = 0.34 if not is_indoor else 0.42
-            for cm in contact_draws:
-                prog_contact["u_model"].write(cm.T.tobytes())
-                vao_contact.render()
-            ctx.depth_mask = True
-
-        if face_draws:
-            ctx.depth_mask = False
-            ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
             sh_depth.use(0)
-            prog_face["u_vp"].write(vp.T.tobytes())
-            prog_face["u_light_vp"].write(light_vp.T.tobytes())
-            for fm, ftex in face_draws:
-                ftex.use(5)
-                prog_face["u_model"].write(fm.T.tobytes())
-                vao_face.render()
+            pt_sh_depth.use(10)
+            # v2.9.0: Per-frame camera-relative Cinema Rim direction (behind/above/side opposite camera, matching HERO_RIMS)
+            _rdir = fwd * 0.72 + right * 0.42 + up_w * 0.55
+            _rdir = _rdir / max(1e-6, float(np.linalg.norm(_rdir)))
+            prog_main["u_hero_rim_dir"].value = tuple(_rdir.tolist())
+            prog_main["u_vp"].write(vp_j.T.tobytes())
+            prog_main["u_light_vp"].write(light_vp.T.tobytes())
+            prog_main["u_cam_pos"].value = tuple(cam_pos.tolist())
+            _last_is_set = -1
+            _last_ut = _last_un = _last_ue = _last_umr = -1
+            _last_atex = _last_ntex = _last_etex = _last_mrtex = None
+            for vao_m, _, m_b, col, rough, metal, em_col, atex, ntex, etex, mrtex, is_set in draws:
+                _u_main_model.write(m_b)
+                _u_main_color.value = col
+                _u_main_rough.value = rough
+                _u_main_metal.value = metal
+                _u_main_emit.value = em_col
+                if is_set != _last_is_set:
+                    _u_main_is_set.value = is_set; _last_is_set = is_set
+                if atex is not None:
+                    if atex is not _last_atex: atex.use(1); _last_atex = atex
+                    if _last_ut != 1: _u_main_use_tex.value = 1; _last_ut = 1
+                elif _last_ut != 0:
+                    _u_main_use_tex.value = 0; _last_ut = 0
+                if ntex is not None:
+                    if ntex is not _last_ntex: ntex.use(2); _last_ntex = ntex
+                    if _last_un != 1: _u_main_use_norm.value = 1; _last_un = 1
+                elif _last_un != 0:
+                    _u_main_use_norm.value = 0; _last_un = 0
+                if etex is not None:
+                    if etex is not _last_etex: etex.use(3); _last_etex = etex
+                    if _last_ue != 1: _u_main_use_emit.value = 1; _last_ue = 1
+                elif _last_ue != 0:
+                    _u_main_use_emit.value = 0; _last_ue = 0
+                if mrtex is not None:
+                    if mrtex is not _last_mrtex: mrtex.use(4); _last_mrtex = mrtex
+                    if _last_umr != 1: _u_main_use_mr.value = 1; _last_umr = 1
+                elif _last_umr != 0:
+                    _u_main_use_mr.value = 0; _last_umr = 0
+                vao_m.render()
+
+            # Transparent passes: Foot Contact Shadows + Scene-Lit sv5 Faces + Billboard Weather + Eye Glint
+            ctx.enable(moderngl.BLEND)
             ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-            ctx.depth_mask = True
 
-        if weather_kind:
-            ctx.depth_mask = False
-            ws = WEATHER_PRESETS[weather_kind]
-            sx, _sy, sz = ws["size"]
-            prog_weather["u_vp"].write(vp.T.tobytes())
-            prog_weather["u_color"].value = _srgb_to_lin(ws["color"])
-            prog_weather["u_alpha"].value = ws["alpha"]
-            for (ox, oy, oz, ph) in weather_particles:
-                z_drop = ((oz - ws["speed"] * t_now + 3.0) % 12.0) - 3.0
-                sw = math.sin(t_now * 2.2 + ph) * ws["sway"] * 0.35
-                p_world = cam_pos + right * (ox + sw) + fwd * oy + np.array([0.0, 0.0, z_drop], dtype="f4")
-                prog_weather["u_model"].write((mat4_translate(*p_world.tolist()) @ bb_rot @ mat4_scale(sx, 1.0, sz)).T.tobytes())
-                vao_weather.render()
-            ctx.depth_mask = True
+            if contact_draws:
+                ctx.depth_mask = False
+                prog_contact["u_vp"].write(vp_j.T.tobytes())
+                prog_contact["u_alpha"].value = 0.68 if not is_indoor else 0.74
+                for cm in contact_draws:
+                    prog_contact["u_model"].write(cm.T.tobytes())
+                    vao_contact.render()
+                ctx.depth_mask = True
 
-        if glint_draws:
-            ctx.depth_mask = False
-            prog_glint["u_vp"].write(vp.T.tobytes())
-            for gm, gcol, galpha in glint_draws:
-                prog_glint["u_model"].write(gm.T.tobytes())
-                prog_glint["u_color"].value = gcol
-                prog_glint["u_alpha"].value = galpha
-                vao_glint.render()
-            ctx.depth_mask = True
+            if face_draws:
+                ctx.depth_mask = False
+                ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
+                sh_depth.use(0)
+                prog_face["u_vp"].write(vp_j.T.tobytes())
+                prog_face["u_light_vp"].write(light_vp.T.tobytes())
+                for fm, ftex in face_draws:
+                    ftex.use(5)
+                    prog_face["u_model"].write(fm.T.tobytes())
+                    vao_face.render()
+                ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+                ctx.depth_mask = True
 
-        ctx.disable(moderngl.BLEND)
-        # v2.9.2: Lock DoF focus plane to the visible hero's actual head depth so hero is NEVER out of focus
-        if actor_head_world:
-            _primary_h = actor_head_world.get("hero")
-            if _primary_h is None:
-                _primary_h = next(iter(actor_head_world.values()))
-            _hero_z = float(np.dot(_primary_h - cam_pos, fwd))
-            if _hero_z > 0.5:
-                focus_dist = _hero_z
-        ctx.copy_framebuffer(target_fbo, fbo_msaa)
+            if weather_kind:
+                ctx.depth_mask = False
+                ws = WEATHER_PRESETS[weather_kind]
+                sx, _sy, sz = ws["size"]
+                prog_weather["u_vp"].write(vp_j.T.tobytes())
+                prog_weather["u_color"].value = _srgb_to_lin(ws["color"])
+                prog_weather["u_alpha"].value = ws["alpha"]
+                for (ox, oy, oz, ph) in weather_particles:
+                    z_drop = ((oz - ws["speed"] * t_now + 3.0) % 12.0) - 3.0
+                    sw = math.sin(t_now * 2.2 + ph) * ws["sway"] * 0.35
+                    p_world = cam_pos + right * (ox + sw) + fwd * oy + np.array([0.0, 0.0, z_drop], dtype="f4")
+                    prog_weather["u_model"].write((mat4_translate(*p_world.tolist()) @ bb_rot @ mat4_scale(sx, 1.0, sz)).T.tobytes())
+                    vao_weather.render()
+                ctx.depth_mask = True
+
+            if glint_draws:
+                ctx.depth_mask = False
+                prog_glint["u_vp"].write(vp_j.T.tobytes())
+                for gm, gcol, galpha in glint_draws:
+                    prog_glint["u_model"].write(gm.T.tobytes())
+                    prog_glint["u_color"].value = gcol
+                    prog_glint["u_alpha"].value = galpha
+                    vao_glint.render()
+                ctx.depth_mask = True
+
+            ctx.disable(moderngl.BLEND)
+            # v2.9.2: Lock DoF focus plane to the visible hero's actual head depth so hero is NEVER out of focus
+            if actor_head_world:
+                _primary_h = actor_head_world.get("hero")
+                if _primary_h is None:
+                    _primary_h = next(iter(actor_head_world.values()))
+                _hero_z = float(np.dot(_primary_h - cam_pos, fwd))
+                if _hero_z > 0.5:
+                    focus_dist = _hero_z
+
+            if _eff_taa == 1:
+                ctx.copy_framebuffer(target_fbo, fbo_msaa)
+            else:
+                # Sample 0 preserves exact unjittered depth in target_fbo; all samples accumulate into fbo_taa
+                if _tj == 0:
+                    ctx.copy_framebuffer(target_fbo, fbo_msaa)
+                    src_t = scene_tex0 if target_fbo is fbo_res0 else scene_tex1
+                else:
+                    ctx.copy_framebuffer(fbo_taa_tmp, fbo_msaa)
+                    src_t = taa_tmp_tex
+                fbo_taa.use(); ctx.viewport = (0, 0, width, height)
+                ctx.disable(moderngl.DEPTH_TEST)
+                ctx.enable(moderngl.BLEND)
+                ctx.blend_func = moderngl.ONE, moderngl.ONE
+                src_t.use(0)
+                prog_taa_add["u_tex"].value = 0
+                prog_taa_add["u_w"].value = 1.0 / float(_eff_taa)
+                vao_taa_add.render(moderngl.TRIANGLES)
+                ctx.disable(moderngl.BLEND)
+                ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+                ctx.enable(moderngl.DEPTH_TEST)
+        if _eff_taa > 1:
+            # Copy accumulated HDR color into target_fbo color attachment (preserving target_fbo's unjittered depth!)
+            target_fbo.use(); ctx.viewport = (0, 0, width, height)
+            ctx.disable(moderngl.DEPTH_TEST)
+            taa_tex.use(0)
+            prog_taa_add["u_tex"].value = 0
+            prog_taa_add["u_w"].value = 1.0
+            vao_taa_add.render(moderngl.TRIANGLES)
+            ctx.enable(moderngl.DEPTH_TEST)
         return focus_dist, vp, inv_vp, cam_pos, float(c.get("fov", 36.0))
 
     t0 = time.perf_counter()
+    _cam_sy_v = float(os.environ.get("CAM_SHIFT_Y", "-0.11"))
     for step_i, fi in enumerate(render_indices):
         is_blurred = 0
-        if blur > 0.01 and len(all_frames) > 1:
-            dt = 0.25 * float(blur)
-            fr_a = interpolate_frame(all_frames, fi - dt)
-            fr_b = interpolate_frame(all_frames, fi + dt)
-            # v2.8.7: Lock discrete face/blink/eye state to current frame so motion blur never double-exposes expressions
-            ref_actors = all_frames[fi].get("actors", {})
-            for _fr_sub in (fr_a, fr_b):
-                for _an, _st in _fr_sub.get("actors", {}).items():
-                    _ref = ref_actors.get(_an)
-                    if _ref:
-                        for _fk in ("face", "face_base", "blink_amt", "eye_offset"):
-                            if _fk in _ref:
-                                _st[_fk] = _ref[_fk]
-            focus_dist, last_vp, last_inv_vp, last_cam_pos, last_fov = _render_substep(fr_a, (fi - dt) / float(fps), fbo_res0)
-            _render_substep(fr_b, (fi + dt) / float(fps), fbo_res1)
-            fbo_accum.use(); ctx.viewport = (0, 0, width, height)
-            ctx.disable(moderngl.DEPTH_TEST)
-            scene_tex0.use(0); scene_tex1.use(1)
-            prog_accum["u_tex0"].value = 0; prog_accum["u_tex1"].value = 1
-            vao_accum.render(moderngl.TRIANGLES)
-            active_scene_tex = accum_tex
-            is_blurred = 1
+        if not _use_vel_mb:
+            if blur > 0.01 and len(all_frames) > 1:
+                dt = 0.25 * float(blur)
+                fr_a = interpolate_frame(all_frames, fi - dt)
+                fr_b = interpolate_frame(all_frames, fi + dt)
+                # v2.8.7: Lock discrete face/blink/eye state to current frame so motion blur never double-exposes expressions
+                ref_actors = all_frames[fi].get("actors", {})
+                for _fr_sub in (fr_a, fr_b):
+                    for _an, _st in _fr_sub.get("actors", {}).items():
+                        _ref = ref_actors.get(_an)
+                        if _ref:
+                            for _fk in ("face", "face_base", "blink_amt", "eye_offset"):
+                                if _fk in _ref:
+                                    _st[_fk] = _ref[_fk]
+                focus_dist, last_vp, last_inv_vp, last_cam_pos, last_fov = _render_substep(fr_a, (fi - dt) / float(fps), fbo_res0, reuse_shadows=False)
+                _render_substep(fr_b, (fi + dt) / float(fps), fbo_res1, reuse_shadows=_share_mb_shadows)
+                fbo_accum.use(); ctx.viewport = (0, 0, width, height)
+                ctx.disable(moderngl.DEPTH_TEST)
+                scene_tex0.use(0); scene_tex1.use(1)
+                prog_accum["u_tex0"].value = 0; prog_accum["u_tex1"].value = 1
+                vao_accum.render(moderngl.TRIANGLES)
+                active_scene_tex = accum_tex
+                is_blurred = 1
+            else:
+                focus_dist, last_vp, last_inv_vp, last_cam_pos, last_fov = _render_substep(all_frames[fi], fi / float(fps), fbo_res0)
+                active_scene_tex = scene_tex0
         else:
-            focus_dist, last_vp, last_inv_vp, last_cam_pos, last_fov = _render_substep(all_frames[fi], fi / float(fps), fbo_res0)
-            active_scene_tex = scene_tex0
+            fr_cur = all_frames[fi]
+            c_cur = fr_cur["cam"]
+            cam_pos_cur = np.array(c_cur["pos"], dtype="f4")
+            is_cut = (
+                step_i == 0
+                or not _vel_state["hist_valid"]
+                or _vel_state["prev_cut"] != fr_cur.get("cut")
+                or float(np.linalg.norm(cam_pos_cur - _vel_state["prev_cam_pos"])) > 3.5
+            )
+            prev_vp_b = None if is_cut else _vel_state["prev_vp_b"]
+            if prev_vp_b is None and fi > 0:
+                fr_p = all_frames[fi - 1]
+                cp_p = np.array(fr_p["cam"]["pos"], dtype="f4")
+                if fr_p.get("cut") == fr_cur.get("cut") and float(np.linalg.norm(cam_pos_cur - cp_p)) <= 3.5:
+                    _cp = fr_p["cam"]
+                    _vp_p = mat4_perspective(_cp.get("fov", 36.0), width / float(height), 0.1, 5000.0, _cp.get("sx", 0.0), _cp.get("sy", 0.0) + _cam_sy_v) @ mat4_look_at(cp_p, np.array(_cp["target"], dtype="f4"), _cp.get("roll", 0.0))
+                    prev_vp_b = _vp_p.T.tobytes()
+
+            use_1pass_taa = (not is_cut) and (len(render_indices) > 1)
+            focus_dist, last_vp, last_inv_vp, last_cam_pos, last_fov = _render_substep(
+                fr_cur, fi / float(fps), fbo_res0, reuse_shadows=False,
+                taa_override=(1 if use_1pass_taa else _taa_n),
+                jitter_idx=((fi % len(_halton_pts)) if use_1pass_taa else 0),
+                collect_vel=True,
+            )
+            last_vp_b = last_vp.T.tobytes()
+            has_valid_vel = (prev_vp_b is not None)
+            if has_valid_vel:
+                fbo_vel.use(); ctx.viewport = (0, 0, width, height)
+                fbo_vel.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
+                ctx.disable(moderngl.DEPTH_TEST)
+                prog_vel_bg["u_inv_vp"].write(last_inv_vp.T.tobytes())
+                prog_vel_bg["u_prev_vp"].write(prev_vp_b)
+                vao_vel_bg.render(moderngl.TRIANGLES)
+                ctx.enable(moderngl.DEPTH_TEST)
+                prog_vel["u_vp"].write(last_vp_b)
+                prog_vel["u_prev_vp"].write(prev_vp_b)
+                _prev_models = _vel_state["prev_models"]
+                for _vao_v, _vkey, _vm_b in _last_vel_draws:
+                    prog_vel["u_model"].write(_vm_b)
+                    prog_vel["u_prev_model"].write(_prev_models.get(_vkey, _vm_b))
+                    _vao_v.render()
+
+            ctx.disable(moderngl.DEPTH_TEST)
+            if use_1pass_taa and has_valid_vel:
+                fbo_taa_out.use(); ctx.viewport = (0, 0, width, height)
+                scene_tex0.use(0); taa_hist_tex.use(1); vel_tex.use(2)
+                vao_taa_real.render(moderngl.TRIANGLES)
+                fbo_taa_hist.use(); ctx.viewport = (0, 0, width, height)
+                taa_out_tex.use(0); prog_taa_add["u_tex"].value = 0; prog_taa_add["u_w"].value = 1.0
+                vao_taa_add.render(moderngl.TRIANGLES)
+                taa_color_tex = taa_out_tex
+            else:
+                fbo_taa_hist.use(); ctx.viewport = (0, 0, width, height)
+                scene_tex0.use(0); prog_taa_add["u_tex"].value = 0; prog_taa_add["u_w"].value = 1.0
+                vao_taa_add.render(moderngl.TRIANGLES)
+                taa_color_tex = scene_tex0
+
+            if blur > 0.01 and has_valid_vel:
+                fbo_accum.use(); ctx.viewport = (0, 0, width, height)
+                taa_color_tex.use(0); vel_tex.use(1); scene_depth0.use(2)
+                prog_vel_mb["u_mb_scale"].value = float(blur) * 0.5
+                prog_vel_mb["u_jitter_seed"].value = float(fi % 16)
+                vao_vel_mb.render(moderngl.TRIANGLES)
+                active_scene_tex = accum_tex
+                is_blurred = 1
+            else:
+                active_scene_tex = taa_color_tex
+
+            _vel_state["prev_vp_b"] = last_vp_b
+            _vel_state["prev_cam_pos"] = cam_pos_cur
+            _vel_state["prev_cut"] = fr_cur.get("cut")
+            _vel_state["prev_models"] = {_vkey: _vm_b for _, _vkey, _vm_b in _last_vel_draws}
+            _vel_state["hist_valid"] = True
 
         ctx.disable(moderngl.DEPTH_TEST)
         src_tex = active_scene_tex
@@ -2234,24 +3440,64 @@ def render_limitbreaker_v2(
             prog_kdown["u_threshold"].value = 1 if lvl == 0 else 0
             vao_kdown.render(moderngl.TRIANGLES)
             src_tex = bloom_texs[lvl]
+        # v4.0 Invention #2: True 5-Mip Multi-Octave Additive Pyramid Bloom (wide silky EEVEE glare halo!)
+        ctx.enable(moderngl.BLEND)
+        try:
+            ctx.blend_equation = moderngl.FUNC_ADD
+        except Exception:
+            pass
+        # Standard additive blend (ONE, ONE) with energy-preserving 0.52 octave scale in KAWASE_UP_FS
+        ctx.blend_func = moderngl.ONE, moderngl.ONE
         for lvl in range(len(bloom_fbos) - 2, -1, -1):
             bfbo, bsz = bloom_fbos[lvl], bloom_sizes[lvl]
             bfbo.use(); ctx.viewport = (0, 0, bsz[0], bsz[1])
             bloom_texs[lvl + 1].use(0); prog_kup["u_tex"].value = 0
             prog_kup["u_halfpixel"].value = (0.5 / bsz[0], 0.5 / bsz[1])
             vao_kup.render(moderngl.TRIANGLES)
+        ctx.disable(moderngl.BLEND)
+        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+
+        # v5.4: Half-res shadow-mapped volumetric ray march + separable depth-aware bilateral denoise
+        if _vol_mult > 0.0005 and _last_vol_state.get("pt_vps_bytes") is not None:
+            fbo_vol0.use(); ctx.viewport = (0, 0, vol_w, vol_h)
+            sh_depth.use(0); scene_depth0.use(7); pt_sh_depth.use(10)
+            prog_vol["u_inv_vp"].write(last_inv_vp.T.tobytes())
+            prog_vol["u_light_vp"].write(_last_vol_state["light_vp_bytes"])
+            prog_vol["u_cam_pos"].value = tuple(last_cam_pos.tolist())
+            prog_vol["u_n_pt_sh"].value = int(_last_vol_state["n_pt_sh"])
+            prog_vol["u_n_static_lights"].value = int(_last_vol_state["n_static_lights"])
+            prog_vol["u_lpos"].value = _last_vol_state["lpos_arr"]
+            prog_vol["u_lcol"].value = _last_vol_state["lcol_arr"]
+            prog_vol["u_lpow"].value = _last_vol_state["lpow_arr"]
+            prog_vol["u_pt_vp"].write(_last_vol_state["pt_vps_bytes"])
+            prog_vol["u_vol_density"].value = float(_vol_density)
+            prog_vol["u_jitter_seed"].value = float(fi % 16)
+            vao_vol.render(moderngl.TRIANGLES)
+
+            fbo_vol1.use(); ctx.viewport = (0, 0, vol_w, vol_h)
+            vol_tex0.use(0); scene_depth0.use(7)
+            prog_vol_dn["u_dir"].value = (1.0 / float(vol_w), 0.0)
+            vao_vol_dn.render(moderngl.TRIANGLES)
+
+            fbo_vol0.use(); ctx.viewport = (0, 0, vol_w, vol_h)
+            vol_tex1.use(0); scene_depth0.use(7)
+            prog_vol_dn["u_dir"].value = (0.0, 1.0 / float(vol_h))
+            vao_vol_dn.render(moderngl.TRIANGLES)
+            prog_comp["u_vol_str"].value = 1.0
+        else:
+            prog_comp["u_vol_str"].value = 0.0
 
         fbo_comp.use(); ctx.viewport = (0, 0, width, height)
-        active_scene_tex.use(6); scene_depth0.use(7); bloom_texs[0].use(8)
+        active_scene_tex.use(6); scene_depth0.use(7); bloom_texs[0].use(8); vol_tex0.use(11)
         prog_comp["u_focus_dist"].value = focus_dist
         # v2.9.0: Shot-size-driven auto-DoF (matches Blender auto_fstop: creamy bokeh on close-ups, crisp on wide shots)
         if dof < 0 or _dof_scale <= 0.001:
             _frame_dof = 0.0
         elif dof == 0:
             _framed_h = 2.0 * focus_dist * math.tan(math.radians(max(12.0, min(90.0, last_fov))) / 2.0)
-            # Smooth mapping: h <= 7.0 (tight CU) -> 11.5 px | h = 12.0 (MS) -> 5.5 px | h >= 21.0 (WS) -> 0.0 px
-            _t_cu = max(0.0, min(1.0, (21.0 - _framed_h) / 14.0))
-            _frame_dof = (11.5 * (_t_cu ** 1.35)) * (width / 1080.0) * _dof_scale
+            # v3.2: Richer cinema bokeh on CU & medium shots (h <= 7.5 -> 13.5 px | h = 13 -> 6.8 px | h >= 24 -> 0 px)
+            _t_cu = max(0.0, min(1.0, (24.0 - _framed_h) / 16.5))
+            _frame_dof = (13.5 * (_t_cu ** 1.20)) * (width / 1080.0) * _dof_scale
         else:
             _frame_dof = max(1.0, min(14.0, 22.0 / max(1.4, dof))) * (width / 1080.0) * _dof_scale
         prog_comp["u_dof_strength"].value = float(_frame_dof)
@@ -2272,16 +3518,28 @@ def render_limitbreaker_v2(
         elif is_dir_out:
             dst_png = os.path.join(out_path, f"{fi + 1:04d}.png")
             def _save_png(buf, path, w_=width, h_=height):
-                Image.frombytes("RGB", (w_, h_), buf).transpose(Image.FLIP_TOP_BOTTOM).save(path, compress_level=1)
+                Image.frombytes("RGB", (w_, h_), buf, "raw", "RGB", 0, -1).save(path, compress_level=1)
             png_futs.append(png_pool.submit(_save_png, raw, dst_png))
         else:
-            ff.stdin.write(raw)
+            if pipe_writer is not None:
+                pipe_writer.write(raw)
+            else:
+                ff.stdin.write(raw)
 
         if step_i in sample_indices and sheet_out:
-            im = Image.frombytes("RGB", (width, height), raw).transpose(Image.FLIP_TOP_BOTTOM)
+            im = Image.frombytes("RGB", (width, height), raw)
+            if not _pipe_vflip:
+                im = im.transpose(Image.FLIP_TOP_BOTTOM)
             sample_imgs.append(im.resize((360, 640)))
 
-    if ff is not None: ff.stdin.close(); ff.wait()
+    if pipe_writer is not None:
+        pipe_writer.close()
+    elif ff is not None:
+        ff.stdin.close()
+        _ff_err = ff.stderr.read() if ff.stderr is not None else b""
+        _ff_rc = ff.wait()
+        if _ff_rc != 0:
+            raise RuntimeError(f"FFmpeg exited with code {_ff_rc} | stderr={_ff_err.decode('utf-8', errors='replace').strip()}")
     if png_pool is not None:
         for fut in png_futs: fut.result()
         png_pool.shutdown(wait=True)
@@ -2291,7 +3549,7 @@ def render_limitbreaker_v2(
         sheet = Image.new("RGB", (360 * len(sample_imgs), 640))
         for i, im in enumerate(sample_imgs): sheet.paste(im, (i * 360, 0))
         sheet.save(sheet_out, quality=92)
-    print(f"[axlgl v3.0] Rendered {len(render_indices)} frames in {dt_all:.2f}s ({len(render_indices)/max(dt_all,1e-4):.1f} FPS) | codec={codec} -> {out_path}")
+    print(f"[axlgl v5.6] Rendered {len(render_indices)} frames in {dt_all:.2f}s ({len(render_indices)/max(dt_all,1e-4):.1f} FPS) | codec={codec} -> {out_path}")
 
 
 
@@ -2529,13 +3787,13 @@ def render_glb(
     fbo_glass = ctx.framebuffer(color_attachments=[glass_tex], depth_attachment=glass_depth)
 
     sh_depth = ctx.depth_texture((2048, 2048))
-    sh_depth.compare_func = "<="
-    sh_depth.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    sh_depth.compare_func = ""
+    sh_depth.filter = (moderngl.NEAREST, moderngl.NEAREST)
     fbo_sh = ctx.framebuffer(depth_attachment=sh_depth)
 
     pt_sh_depth = ctx.depth_texture((2304, 1536))
-    pt_sh_depth.compare_func = "<="
-    pt_sh_depth.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    pt_sh_depth.compare_func = ""
+    pt_sh_depth.filter = (moderngl.NEAREST, moderngl.NEAREST)
 
     bloom_texs, bloom_fbos, bloom_sizes = [], [], []
     bw, bh = max(2, width // 2), max(2, height // 2)
@@ -2572,11 +3830,16 @@ def render_glb(
     prog_main["u_mr_tex"].value = 4
     prog_main["u_pt_shadow_atlas"].value = 10
     prog_main["u_n_pt_sh"].value = 0
+    prog_main["u_n_static_lights"].value = 12
     prog_main["u_sun_dir"].value = tuple(sdir.tolist())
     prog_main["u_sun_col"].value = lk["sun_col"]
     prog_main["u_sun_int"].value = lk["sun_int"]
     prog_main["u_amb_sky"].value = amb_sky
     prog_main["u_amb_gnd"].value = amb_gnd
+    prog_main["u_use_sh"].value = 0
+    prog_main["u_sh_blend"].value = 0.0
+    prog_main["u_sh_scale"].value = 1.0
+    prog_main["u_sh"].value = [(0.0, 0.0, 0.0)] * 9
     prog_main["u_haze_col"].value = lk["haze_col"]
     prog_main["u_hero_rim_col"].value = rim_col
     prog_main["u_hero_rim_str"].value = 0.34
@@ -2593,6 +3856,8 @@ def render_glb(
     prog_comp["u_scene"].value = 6
     prog_comp["u_depth"].value = 7
     prog_comp["u_bloom"].value = 8
+    prog_comp["u_vol"].value = 11
+    prog_comp["u_vol_str"].value = 0.0
     prog_comp["u_bloom_str"].value = lk["bloom"]
     prog_comp["u_exposure"].value = float(lk.get("exposure", 0.0))
     prog_comp["u_sat"].value = float(lk.get("sat", 1.06))
@@ -2601,8 +3866,12 @@ def render_glb(
     prog_comp["u_tonemap_mode"].value = tm_mode
     prog_comp["u_vignette"].value = 0.06
     prog_comp["u_texel"].value = (1.0 / width, 1.0 / height)
+    prog_comp["u_sky_top"].value = lk["sky_top"]
+    prog_comp["u_sky_bot"].value = lk["sky_bot"]
+    prog_comp["u_ssgi_str"].value = float(os.environ.get("AXLGL_SSGI", "0.26"))
     prog_fxaa["u_tex"].value = 9
     prog_fxaa["u_texel"].value = (1.0 / width, 1.0 / height)
+    prog_fxaa["u_vflip"].value = 0
 
     id_bones = np.repeat(np.eye(4, dtype="f4")[None, :, :], 128, axis=0)
     id_bones_bytes = np.transpose(id_bones, (0, 2, 1)).astype("f4").tobytes()
@@ -2785,7 +4054,7 @@ def render_glb(
         prog_comp["u_godrays_str"].value = float(godrays if sun_in_front else 0.0)
 
         fbo_comp.use(); ctx.viewport = (0, 0, width, height)
-        active_tex.use(6); active_depth.use(7); bloom_texs[0].use(8)
+        active_tex.use(6); active_depth.use(7); bloom_texs[0].use(8); bloom_texs[0].use(11)
         prog_comp["u_focus_dist"].value = float(cam_dist)
         prog_comp["u_dof_strength"].value = 0.0 if dof < 0 else (5.5 * (width / 1080.0) if dof == 0 else float(dof))
         prog_comp["u_vp"].write(vp.T.tobytes())
@@ -2808,11 +4077,14 @@ def render_glb(
         ff.stdin.close()
         ff.wait()
     dt = time.perf_counter() - t0
-    print(f"[axlgl v3.0] Rendered {n_frames} frame(s) from {os.path.basename(glb_path)} in {dt:.2f}s ({n_frames / max(dt, 1e-4):.1f} FPS) -> {out_path}")
+    print(f"[axlgl v5.6] Rendered {n_frames} frame(s) from {os.path.basename(glb_path)} in {dt:.2f}s ({n_frames / max(dt, 1e-4):.1f} FPS) -> {out_path}")
+
+
+render_bake = render_limitbreaker_v2
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="axlgl", description="axlgl v3.0 — Fast cross-platform ModernGL PBR cinema renderer")
+    ap = argparse.ArgumentParser(prog="axlgl", description="axlgl v5.6 — Fast cross-platform ModernGL PBR cinema renderer")
     ap.add_argument("input_path", help="Path to a .glb model/animation or a town-story-engine bake.json")
     ap.add_argument("out_path", help="Output .mp4, .png, or frame directory")
     ap.add_argument("--glb-cache", default="./glb_cache")
@@ -2825,6 +4097,7 @@ def main():
     ap.add_argument("--weather", default="auto")
     ap.add_argument("--frames", default=None)
     ap.add_argument("--engine-dir", default=".")
+    ap.add_argument("--calib", default=None, help="Optional path to axlgl_eevee_calib.json")
     ap.add_argument("--turntable", action="store_true", help="360-degree camera turntable for .glb inputs")
     ap.add_argument("--duration", type=float, default=4.0, help="Duration in seconds for .glb video output")
     ap.add_argument("--fps", type=int, default=24)
@@ -2846,10 +4119,11 @@ def main():
     else:
         render_bake(
             args.input_path, args.out_path, args.glb_cache,
-            res=(w, h), look_override=args.look, vo_wav=args.vo_wav,
+            width=w, height=h, look_override=args.look, vo_wav=args.vo_wav,
             sheet_out=args.sheet, blur=args.blur, dof=args.dof,
             weather_mode=args.weather, frames_range=args.frames,
             engine_dir=args.engine_dir,
+            calib_path=args.calib,
         )
 
 
